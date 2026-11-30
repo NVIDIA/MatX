@@ -54,7 +54,7 @@ jobs:
           cd build
           /opt/nvidia/run_from_venv.sh cmake .. \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DMATX_BUILD_32_BIT=${{ matrix.build_32_bit }} \          
+            -DMATX_BUILD_32_BIT=${{ matrix.build_32_bit }} \
             -DMATX_EN_CUDSS=ON \
             -DMATX_EN_X86_FFTW=ON \
             -DMATX_EN_OPENBLAS=ON \
