@@ -65,7 +65,8 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_NAME" == main ]]; then
             cd build
-            /opt/nvidia/run_from_venv.sh make -j test
+            /opt/nvidia/run_from_venv.sh ctest --test-dir test -j4 --output-on-failure --no-tests=error \
+              --output-junit "$GITHUB_WORKSPACE/build/ctest.xml"
           else
             cd build/test
             /opt/nvidia/run_from_venv.sh ctest -V --no-tests=error \
