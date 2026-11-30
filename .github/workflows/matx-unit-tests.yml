@@ -11,8 +11,13 @@ permissions:
 
 jobs:
   unit-tests:
-    name: Linux CUDA unit tests
+    name: Linux CUDA unit tests (${{ matrix.build_type }}, 32-bit ${{ matrix.build_32_bit }})
     runs-on: linux-amd64-gpu-h100-latest-1
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+        build_32_bit: ['OFF', 'ON']    
     timeout-minutes: 500
     container:
       # MatX CUDA 13.0.1 / Ubuntu 24.04 (amd64)
@@ -48,6 +53,8 @@ jobs:
           mkdir build
           cd build
           /opt/nvidia/run_from_venv.sh cmake .. \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DMATX_BUILD_32_BIT=${{ matrix.build_32_bit }} \          
             -DMATX_EN_CUDSS=ON \
             -DMATX_EN_X86_FFTW=ON \
             -DMATX_EN_OPENBLAS=ON \
@@ -83,7 +90,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: matx-unit-test-results
+          name: matx-unit-test-results-${{ matrix.build_type }}-32bit-${{ matrix.build_32_bit }}
           path: |
             build/ctest.xml
             build/test/Testing/Temporary/LastTest.log
@@ -91,6 +98,7 @@ jobs:
             build/filtered_coverage.info
 
       - name: Publish coverage to Coveralls
+        if: ${{ matrix.build_type == 'Debug' && matrix.build_32_bit == 'OFF' }}
         uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
         env:
           COVERALLS_PULL_REQUEST: ${{ steps.source.outputs.pr_number }}
