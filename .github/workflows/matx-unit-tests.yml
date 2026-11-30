@@ -30,6 +30,7 @@ jobs:
       - name: Prepare source and coverage metadata
         id: source
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if [[ "$GITHUB_REF_NAME" == pull-request/* ]]; then
             echo "pr_number=${GITHUB_REF_NAME#pull-request/}" >> "$GITHUB_OUTPUT"
             echo "base_sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
