@@ -1,0 +1,103 @@
+name: MatX unit tests
+
+on:
+  push:
+    branches:
+      - main
+      - 'pull-request/[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Linux CUDA unit tests
+    runs-on: linux-amd64-gpu-h100-latest-1
+    timeout-minutes: 500
+    container:
+      # MatX CUDA 13.0.1 / Ubuntu 24.04 (amd64)
+      image: ghcr.io/nvidia/matx/release@sha256:ee4d6caf495c1dd3d1d02b9dc8d3067498a52a92c0d2fa17e4af7e9fda52cbd4
+      options: --gpus 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare source and coverage metadata
+        id: source
+        run: |
+          if [[ "$GITHUB_REF_NAME" == pull-request/* ]]; then
+            echo "pr_number=${GITHUB_REF_NAME#pull-request/}" >> "$GITHUB_OUTPUT"
+            echo "base_sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+            git switch --detach origin/main
+            git -c user.name='MatX CI' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              merge --no-edit "$GITHUB_SHA"
+          fi
+          git show --no-patch --format='Tested commit %H%nParents %P' HEAD
+          echo "Trigger commit: $GITHUB_SHA"
+
+      - name: Build
+        run: |
+          /usr/local/cuda/bin/__nvcc_device_query
+          nvidia-smi
+          mkdir build
+          cd build
+          /opt/nvidia/run_from_venv.sh cmake .. \
+            -DMATX_EN_CUDSS=ON \
+            -DMATX_EN_X86_FFTW=ON \
+            -DMATX_EN_OPENBLAS=ON \
+            -DMATX_EN_COVERAGE=ON \
+            -DMATX_BUILD_TESTS=ON \
+            -DMATX_BUILD_EXAMPLES=ON \
+            -DMATX_BUILD_BENCHMARKS=ON \
+            -DMATX_NVTX_FLAGS=ON \
+            -DMATX_BUILD_DOCS=ON \
+            -DMATX_EN_CUTENSOR=ON \
+            -DMATX_CHECK_NARROWING_CONVERSIONS=ON
+          /opt/nvidia/run_from_venv.sh env NO_COLOR=1 TERM=dumb make Sphinx
+          /opt/nvidia/run_from_venv.sh make -j4
+
+      - name: Test and collect coverage
+        run: |
+          if [[ "$GITHUB_REF_NAME" == main ]]; then
+            cd build
+            /opt/nvidia/run_from_venv.sh make -j test
+          else
+            cd build/test
+            /opt/nvidia/run_from_venv.sh ctest -V --no-tests=error \
+              --output-junit "$GITHUB_WORKSPACE/build/ctest.xml"
+          fi
+          /opt/nvidia/run_from_venv.sh lcov --capture --directory . \
+            --output-file coverage.info --exclude '/tmp/*' --ignore-errors mismatch
+          /opt/nvidia/run_from_venv.sh lcov --extract coverage.info '*/include/matx/*' \
+            --output-file "$GITHUB_WORKSPACE/build/filtered_coverage.info" \
+            --base-directory "$GITHUB_WORKSPACE"
+
+      - name: Upload test and coverage files
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: matx-unit-test-results
+          path: |
+            build/ctest.xml
+            build/test/Testing/Temporary/LastTest.log
+            build/test/Testing/Temporary/LastTestsFailed.log
+            build/filtered_coverage.info
+
+      - name: Publish coverage to Coveralls
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
+        env:
+          COVERALLS_PULL_REQUEST: ${{ steps.source.outputs.pr_number }}
+          COVERALLS_EVENT_TYPE: ${{ github.ref_name == 'main' && 'push' || 'pull_request' }}
+        with:
+          github-token: ${{ github.token }}
+          coverage-reporter-version: v0.6.22
+          file: build/filtered_coverage.info
+          format: lcov
+          git-branch: ${{ github.ref_name }}
+          git-commit: ${{ github.sha }}
+          compare-sha: ${{ steps.source.outputs.base_sha }}
