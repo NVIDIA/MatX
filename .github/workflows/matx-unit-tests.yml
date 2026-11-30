@@ -60,13 +60,13 @@ jobs:
             -DMATX_EN_CUTENSOR=ON \
             -DMATX_CHECK_NARROWING_CONVERSIONS=ON
           /opt/nvidia/run_from_venv.sh env NO_COLOR=1 TERM=dumb make Sphinx
-          /opt/nvidia/run_from_venv.sh make -j4
+          /opt/nvidia/run_from_venv.sh make -j10
 
       - name: Test and collect coverage
         run: |
           if [[ "$GITHUB_REF_NAME" == main ]]; then
             cd build
-            /opt/nvidia/run_from_venv.sh ctest --test-dir test -j4 --output-on-failure --no-tests=error \
+            /opt/nvidia/run_from_venv.sh ctest --test-dir test -j10 --output-on-failure --no-tests=error \
               --output-junit "$GITHUB_WORKSPACE/build/ctest.xml"
           else
             cd build/test
