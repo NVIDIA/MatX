@@ -177,6 +177,15 @@ foreach(test_file ${test_sources})
     create_test_executable(${test_file})
 endforeach()
 
+if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+    CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND IS_NVCPP EQUAL -1)
+    # GCC can diagnose a potential null dereference in Thrust's inlined
+    # OpenMP reduction when compiling this test with optimization.
+    target_compile_options(test_00_operators_sar_bulk_mocomp_test PRIVATE
+        "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CUDA>>:-Xcompiler=-Wno-error=null-dereference>"
+    )
+endif()
+
 target_sources(test_00_tensor_MinimalTensorTests PRIVATE
     00_tensor/MinimalTensorBeforeMatx.cu
     00_tensor/MinimalTensorAfterMatx.cu)
