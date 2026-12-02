@@ -39,6 +39,7 @@
 
 #include "gtest/gtest.h"
 #include "prerun_tester.h"
+#include "streaming_batch_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -124,8 +125,8 @@ bool run_case(Exec &exec, index_t N, index_t M, index_t D, index_t L,
     for (index_t c = 0; c < M; ++c) {
       const OutT ref = y_full(t, c);
       const OutT got = acc(t, c);
-      max_abs = std::max(max_abs, static_cast<double>(cuda::std::abs(ref)));
-      max_err = std::max(max_err, static_cast<double>(cuda::std::abs(got - ref)));
+      max_abs = NanMax(max_abs, static_cast<double>(cuda::std::abs(ref)));
+      max_err = NanMax(max_err, static_cast<double>(cuda::std::abs(got - ref)));
     }
   }
   const double tol = std::is_same_v<FiltT, double> ? 1e-10 : 1e-3;
@@ -351,8 +352,8 @@ TEST(StreamingChannelize, TransformValuedFilterMaterializes)
   for (index_t t = 0; t < T_blocks; t++) {
     for (index_t c = 0; c < M; c++) {
       const CT expected = 2.0f * ref(t, c);
-      max_abs = std::max(max_abs, cuda::std::abs(expected));
-      max_err = std::max(max_err, cuda::std::abs(acc(t, c) - expected));
+      max_abs = NanMax(max_abs, cuda::std::abs(expected));
+      max_err = NanMax(max_err, cuda::std::abs(acc(t, c) - expected));
     }
   }
   EXPECT_LT(max_err, 1e-3f * (1.0f + max_abs)) << "max_err=" << max_err;
@@ -406,8 +407,8 @@ TEST(StreamingChannelize, SegmentLifecycleRunExactlyOnce)
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t t = 0; t < T_blocks; t++) {
     for (index_t c = 0; c < M; c++) {
-      max_abs = std::max(max_abs, cuda::std::abs(ref(t, c)));
-      max_err = std::max(max_err, cuda::std::abs(acc(t, c) - ref(t, c)));
+      max_abs = NanMax(max_abs, cuda::std::abs(ref(t, c)));
+      max_err = NanMax(max_err, cuda::std::abs(acc(t, c) - ref(t, c)));
     }
   }
   EXPECT_LT(max_err, 1e-3f * (1.0f + max_abs)) << "max_err=" << max_err;
@@ -485,8 +486,8 @@ TEST(StreamingChannelize, TransformValuedSegmentMaterializes)
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t t = 0; t < T_blocks; t++) {
     for (index_t c = 0; c < M; c++) {
-      max_abs = std::max(max_abs, cuda::std::abs(ref(t, c)));
-      max_err = std::max(max_err, cuda::std::abs(acc(t, c) - ref(t, c)));
+      max_abs = NanMax(max_abs, cuda::std::abs(ref(t, c)));
+      max_err = NanMax(max_err, cuda::std::abs(acc(t, c) - ref(t, c)));
     }
   }
   EXPECT_LT(max_err, 1e-3f * (1.0f + max_abs)) << "max_err=" << max_err;
@@ -508,4 +509,332 @@ TEST(StreamingChannelize, HostExecutorMatchesOneShot)
       run_case<cuda::std::complex<float>>(exec, N, c.M, c.D, L, chunk);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Batched streams: one object channelizes every row of a [batch..., n] segment
+// into [batch..., blocks, M]. Each row is a different signal, and
+// the reference is the one-shot channelize_poly over the whole [batch..., N]
+// signal, which batches over the same leading dimensions.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Shape [batch..., rows, M].
+template <size_t BATCH_RANK>
+auto BlockShape(const cuda::std::array<index_t, BATCH_RANK> &batch, index_t rows, index_t M)
+{
+  constexpr int R = static_cast<int>(BATCH_RANK) + 2;
+  cuda::std::array<index_t, R> shape{};
+  for (size_t d = 0; d < BATCH_RANK; d++) { shape[d] = batch[d]; }
+  shape[R - 2] = rows;
+  shape[R - 1] = M;
+  return shape;
+}
+
+template <typename InT, size_t BATCH_RANK, typename Exec>
+bool run_batched_case(Exec &exec, const cuda::std::array<index_t, BATCH_RANK> &batch,
+                      index_t N, index_t M, index_t D, index_t L,
+                      const std::vector<index_t> &chunks, SegLayout layout = SegLayout::Dense)
+{
+  using FiltT = typename inner_op_type_t<InT>::type;
+  using OutT = cuda::std::complex<FiltT>;
+  constexpr int BLOCK_DIM = static_cast<int>(BATCH_RANK); // output block (time) dimension
+  std::string desc = "batch=" + BatchStr(batch) + " M=" + std::to_string(M) +
+                     " D=" + std::to_string(D) + " L=" + std::to_string(L) +
+                     " layout=" + SegLayoutName(layout) + " chunks=";
+  for (auto c : chunks) { desc += std::to_string(c) + ","; }
+
+  auto h = make_tensor<FiltT>({L});
+  for (index_t k = 0; k < L; ++k) {
+    h(k) = std::cos(FiltT(0.11) * static_cast<FiltT>(k)) *
+           std::exp(FiltT(-0.004) * static_cast<FiltT>(k));
+  }
+  auto sig = MakeBatchedSignal<InT>(batch, N, N, 1);     // reference input
+  auto store = MakeSegmentStore<InT>(batch, N, layout);   // what feed() reads
+
+  const index_t T = (N + D - 1) / D; // full number of output blocks per channel
+  auto y_full = make_tensor<OutT>(BlockShape(batch, T, M));
+  (y_full = channelize_poly(sig, h, M, D)).run(exec);
+
+  const index_t max_chunk = *std::max_element(chunks.begin(), chunks.end());
+  auto stream_obj = make_channelize_poly_stream<InT>(
+      h, {.num_channels = M, .decimation_factor = D}, batch, exec);
+  auto frame = make_tensor<OutT>(BlockShape(batch, stream_obj.max_output(max_chunk), M));
+  auto acc = make_tensor<OutT>(BlockShape(batch, T, M));
+
+  index_t off = 0;
+  auto collect = [&](index_t cnt) {
+    if (cnt > 0 && off + cnt <= T) {
+      (detail::SliceDim(acc, BLOCK_DIM, off, off + cnt) =
+           detail::SliceDim(frame, BLOCK_DIM, 0, cnt)).run(exec);
+    }
+    off += cnt;
+  };
+  size_t ci = 0;
+  for (index_t g = 0; g < N; ) {
+    const index_t nl = std::min(chunks[ci++ % chunks.size()], N - g);
+    collect(WithSegment(store, layout, g, nl,
+                        [&](const auto &seg) { return stream_obj.feed(seg, frame); }));
+    g += nl;
+  }
+  collect(stream_obj.flush(frame));
+  exec.sync();
+
+  EXPECT_EQ(off, T) << desc;
+  if (off != T) return false;
+
+  double max_err, max_abs;
+  MaxAbsErr(acc, y_full, BatchRows(batch) * T * M, max_err, max_abs);
+  const double tol = std::is_same_v<FiltT, double> ? 1e-10 : 1e-3;
+  const bool ok = max_err < tol * (1.0 + max_abs);
+  EXPECT_TRUE(ok) << desc << " max_err=" << max_err << " max_abs=" << max_abs;
+  return ok;
+}
+
+using Batch1 = cuda::std::array<index_t, 1>;
+using Batch2 = cuda::std::array<index_t, 2>;
+
+} // namespace
+
+// Maximally decimated, integer- and rational-oversampled configurations with
+// fixed and varying feed sizes, for rank-1 and rank-2 batches and real and
+// complex inputs.
+TEST(StreamingChannelize, BatchedMatchesOneShot)
+{
+  cudaExecutor exec{};
+  struct Cfg { index_t M, D; };
+  const index_t N = 2048;
+  const std::vector<std::vector<index_t>> schedules = {{1}, {7}, {250}, {1, 7, 64, 3, 1000}};
+  for (Cfg c : {Cfg{4, 4}, Cfg{8, 8}, Cfg{8, 4}, Cfg{9, 6}}) {
+    const index_t L = 4 * c.M;
+    for (const auto &sched : schedules) {
+      run_batched_case<float>(exec, Batch1{3}, N, c.M, c.D, L, sched);
+      run_batched_case<cuda::std::complex<float>>(exec, Batch2{2, 2}, N, c.M, c.D, L, sched);
+    }
+  }
+  run_batched_case<float>(exec, Batch1{3}, 100, 1, 1, 1, {7}); // M == D == 1, L == 1
+}
+
+// The non-fused filter kernels (see large_dispatch_sweep) with batched
+// two-segment inputs, padded-row segments, and the strided concat fallback;
+// plus double precision.
+TEST(StreamingChannelize, BatchedDispatchAndLayouts)
+{
+  cudaExecutor exec{};
+  struct Cfg { index_t M, D, P; };
+  const index_t N = 2051;
+  for (Cfg c : {Cfg{12, 12, 8}, Cfg{64, 32, 8}, Cfg{256, 128, 8}, Cfg{64, 64, 192},
+                Cfg{64, 48, 192}}) {
+    const index_t L = c.P * c.M - 1;
+    for (SegLayout layout : {SegLayout::Dense, SegLayout::PaddedRows, SegLayout::Strided}) {
+      run_batched_case<float>(exec, Batch1{3}, N, c.M, c.D, L, {7, 113, 509}, layout);
+      run_batched_case<cuda::std::complex<float>>(exec, Batch1{2}, N, c.M, c.D, L, {113}, layout);
+    }
+  }
+  for (Cfg c : {Cfg{8, 4, 4}, Cfg{9, 6, 4}, Cfg{64, 32, 8}}) {
+    const index_t L = c.P * c.M - 1;
+    run_batched_case<double>(exec, Batch1{2}, N, c.M, c.D, L, {1, 7, 113, 509});
+    run_batched_case<cuda::std::complex<double>>(exec, Batch1{2}, N, c.M, c.D, L,
+                                                 {1, 7, 113, 509}, SegLayout::Strided);
+  }
+}
+
+TEST(StreamingChannelize, BatchedHostExecutorMatchesOneShot)
+{
+  SingleThreadedHostExecutor exec{};
+  struct Cfg { index_t M, D; };
+  for (Cfg c : {Cfg{8, 8}, Cfg{8, 4}, Cfg{9, 6}}) {
+    for (SegLayout layout : {SegLayout::Dense, SegLayout::Strided}) {
+      run_batched_case<float>(exec, Batch1{3}, 1024, c.M, c.D, 4 * c.M, {7, 113}, layout);
+      run_batched_case<cuda::std::complex<float>>(exec, Batch2{2, 2}, 1024, c.M, c.D, 4 * c.M,
+                                                  {113}, layout);
+    }
+  }
+}
+
+// Batch-shape validation: a zero batch extent is rejected at construction, and
+// a segment or output whose batch dimensions differ from the stream's (or an
+// output with the wrong channel count) is rejected before the segment's
+// lifecycle starts and without consuming the stream.
+TEST(StreamingChannelize, BatchedShapeValidation)
+{
+  cudaExecutor exec{};
+  using T = float;
+  using CT = cuda::std::complex<float>;
+  const index_t B = 3, N = 100, M = 4, D = 3, L = 16;
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; k++) { h(k) = 1.0f / static_cast<float>(k + 1); }
+  // Only an unbatched object can be constructed without a batch shape.
+  using Filt = decltype(h);
+  static_assert(std::is_constructible_v<ChannelizePolyStream<T, Filt, cudaExecutor>, const Filt &,
+                                        const ChannelizePolyStreamParams &, cudaExecutor>);
+  static_assert(!std::is_constructible_v<ChannelizePolyStream<T, Filt, cudaExecutor, 1>, const Filt &,
+                                         const ChannelizePolyStreamParams &, cudaExecutor>);
+  // A braced executor as the third argument still selects the unbatched
+  // overload: the braced batched overload requires its executor argument.
+  static_assert(std::is_same_v<decltype(make_channelize_poly_stream<T>(h, ChannelizePolyStreamParams{}, {0})),
+                               ChannelizePolyStream<T, Filt, cudaExecutor>>);
+  static_assert(std::is_same_v<decltype(make_channelize_poly_stream<T>(h, ChannelizePolyStreamParams{}, {0, true})),
+                               ChannelizePolyStream<T, Filt, cudaExecutor>>);
+  EXPECT_THROW((make_channelize_poly_stream<T>(h, {.num_channels = M, .decimation_factor = D},
+                                                {B, 0}, exec)),
+               detail::matxException);
+
+  auto sig = MakeBatchedSignal<T>(Batch1{B}, N, N, 1);
+  auto wrong_sig = MakeBatchedSignal<T>(Batch1{B - 1}, N, N, 1);
+  auto stream_obj = make_channelize_poly_stream<T>(
+      h, {.num_channels = M, .decimation_factor = D}, {B}, exec);
+  EXPECT_EQ(stream_obj.batch_shape()[0], B);
+  const index_t rows = stream_obj.max_output(N);
+  auto frame = make_tensor<CT>({B, rows, M});
+  auto wrong_batch = make_tensor<CT>({B + 1, rows, M});
+  auto wrong_width = make_tensor<CT>({B, rows, M - 1});
+  for (int which = 0; which < 3; which++) {
+    PreRunLifecycle seg_life;
+    if (which == 0) {
+      auto seg = make_prerun_tester(wrong_sig, seg_life);
+      EXPECT_THROW(stream_obj.feed(seg, frame), detail::matxException);
+    } else {
+      auto seg = make_prerun_tester(sig, seg_life);
+      if (which == 1) {
+        EXPECT_THROW(stream_obj.feed(seg, wrong_batch), detail::matxException);
+      } else {
+        EXPECT_THROW(stream_obj.feed(seg, wrong_width), detail::matxException);
+      }
+    }
+    ExpectLifecycleClean(seg_life, "rejected batched feed " + std::to_string(which),
+                         /*expected_calls=*/0);
+  }
+
+  const index_t T_blocks = (N + D - 1) / D;
+  PreRunLifecycle seg_life;
+  auto seg = make_prerun_tester(sig, seg_life);
+  const index_t fed = stream_obj.feed(seg, frame);
+  ExpectLifecycleClean(seg_life, "batched feed");
+  EXPECT_THROW(stream_obj.flush(wrong_batch), detail::matxException);
+  EXPECT_EQ(fed + stream_obj.flush(frame), T_blocks);
+  exec.sync();
+}
+
+// A computed batched segment: remap<0> selects a subset of a wider signal's
+// rows. The first feed passes it straight to the channelizer's kernels; later
+// feeds read it through the concat fallback.
+TEST(StreamingChannelize, BatchedRemappedRowsMatchOneShot)
+{
+  cudaExecutor exec{};
+  using T = float;
+  using CT = cuda::std::complex<float>;
+  const index_t rows = 6, N = 4096, M = 8, D = 4, L = 32, chunk = 1000;
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; k++) {
+    h(k) = std::cos(0.11f * static_cast<float>(k)) * std::exp(-0.004f * static_cast<float>(k));
+  }
+  auto sig = MakeBatchedSignal<T>(Batch1{rows}, N, N, 1);
+  auto pick = make_tensor<index_t>({3});
+  pick(0) = 4; pick(1) = 0; pick(2) = 3;
+  auto picked = make_tensor<T>({3, N});
+  (picked = remap<0>(sig, pick)).run(exec);
+
+  const index_t T_blocks = (N + D - 1) / D;
+  auto ref = make_tensor<CT>({3, T_blocks, M});
+  (ref = channelize_poly(picked, h, M, D)).run(exec);
+
+  auto stream_obj = make_channelize_poly_stream<T>(
+      h, {.num_channels = M, .decimation_factor = D}, {3}, exec);
+  auto frame = make_tensor<CT>({3, stream_obj.max_output(chunk), M});
+  auto acc = make_tensor<CT>({3, T_blocks, M});
+  index_t off = 0;
+  auto collect = [&](index_t cnt) {
+    if (cnt > 0 && off + cnt <= T_blocks) {
+      (slice(acc, {0, off, 0}, {3, off + cnt, M}) = slice(frame, {0, 0, 0}, {3, cnt, M})).run(exec);
+    }
+    off += cnt;
+  };
+  for (index_t g = 0; g < N; g += chunk) {
+    const index_t nl = std::min(chunk, N - g);
+    collect(stream_obj.feed(remap<0>(slice(sig, {0, g}, {rows, g + nl}), pick), frame));
+  }
+  collect(stream_obj.flush(frame));
+  exec.sync();
+  ASSERT_EQ(off, T_blocks);
+  double max_err, max_abs;
+  MaxAbsErr(acc, ref, 3 * T_blocks * M, max_err, max_abs);
+  EXPECT_LT(max_err, 1e-3 * (1.0 + max_abs)) << "max_err=" << max_err;
+}
+
+// A CUDA batch over channelize_poly's 65535-batch limit is rejected at
+// construction, rather than on the first feed that produces blocks. A batch of
+// exactly 65535 is accepted, and host executors have no such limit.
+TEST(StreamingChannelize, BatchedCudaBatchLimitThrows)
+{
+  cudaExecutor exec{};
+  using T = float;
+  const index_t M = 8, D = 8, L = 32;
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; k++) { h(k) = 1.0f / static_cast<float>(k + 1); }
+  const ChannelizePolyStreamParams params{.num_channels = M, .decimation_factor = D};
+  EXPECT_THROW((make_channelize_poly_stream<T>(h, params, {256, 256}, exec)), detail::matxException);
+  EXPECT_THROW((make_channelize_poly_stream<T>(h, params, {65536}, exec)), detail::matxException);
+  EXPECT_NO_THROW((make_channelize_poly_stream<T>(h, params, {65535}, exec)));
+  SingleThreadedHostExecutor host_exec{};
+  EXPECT_NO_THROW((make_channelize_poly_stream<T>(h, params, {256, 256}, host_exec)));
+  exec.sync();
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+// With real input and a real filter, the CUDA channelizer paths that run a
+// separate FFT stage the filtered data in the output buffer. A batched frame
+// sliced to fewer rows than it holds is not contiguous, but is still reused, so
+// steady-state feeds allocate nothing.
+TEST(StreamingChannelize, BatchedRealInputFeedsDoNotAllocate)
+{
+  cudaExecutor exec{};
+  using T = float;
+  using CT = cuda::std::complex<float>;
+  // M = D = 7 runs a separate FFT for real FP32 input (the plan check below
+  // confirms it). n is a multiple of lcm(M, D), so every feed after the first
+  // produces the same count and reuses the same FFT plan.
+  const index_t B = 3, M = 7, D = 7, L = 8 * M - 1, n = 126, feeds = 12;
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; k++) {
+    h(k) = std::cos(0.11f * static_cast<float>(k)) * std::exp(-0.004f * static_cast<float>(k));
+  }
+  auto sig = MakeBatchedSignal<T>(Batch1{B}, feeds * n, feeds * n, 1);
+  auto stream_obj = make_channelize_poly_stream<T>(
+      h, {.num_channels = M, .decimation_factor = D}, {B}, exec);
+  auto frame = make_tensor<CT>({B, stream_obj.max_output(n), M});
+
+  // Only a backend that runs a separate FFT stages scratch, so check that the
+  // steady-state feeds (n / D blocks read from a [history | segment] buffer)
+  // select one; with the fused kernel this test would pass vacuously.
+  {
+    auto os = detail::SliceDim(frame, 1, 0, n / D);
+    // Non-const, as channelize_exec deduces it, so plan selection sees the same type.
+    detail::SplitUnitStrideOp<T, 2> buf(sig.Data(), stream_obj.history_len(), {sig.Stride(0)},
+                                        sig.Data(), n, {sig.Stride(0)}, {B});
+    const auto plan = detail::cpoly::SelectPlan<decltype(os), decltype(buf), decltype(h), float>(
+        os, buf, h, M, D);
+    ASSERT_TRUE(plan.backend != detail::cpoly::Backend::Fused);
+  }
+
+  index_t g = 0;
+  auto feed_next = [&]() {
+    const index_t cnt = stream_obj.feed(slice(sig, {0, g}, {B, g + n}), frame);
+    g += n;
+    return cnt;
+  };
+  for (int i = 0; i < 3; i++) { feed_next(); }  // warm up: FFT plans, first count
+  exec.sync();
+  size_t current0, total0, max0;
+  matxGetMemoryStats(&current0, &total0, &max0);
+  for (index_t i = 3; i < feeds; i++) {
+    const index_t cnt = feed_next();
+    ASSERT_GT(cnt, 0);
+    ASSERT_LT(cnt, frame.Size(1)) << "the produced rows must leave a gap between batches";
+  }
+  exec.sync();
+  size_t current1, total1, max1;
+  matxGetMemoryStats(&current1, &total1, &max1);
+  EXPECT_EQ(total1, total0) << "steady-state feeds allocated " << (total1 - total0) << " bytes";
 }

@@ -41,6 +41,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 using namespace matx;
@@ -3058,5 +3059,85 @@ TEST(ChannelizePoly, TiledIndexWidthNearInt32Limit)
       EXPECT_NEAR(output(row, c).imag(), expected.imag(), tolerance) << "row=" << row;
     }
   }
+  MATX_EXIT_HANDLER();
+}
+
+// The CUDA kernels put the batch in grid.z, which allows at most 65535 blocks.
+// A larger batch used to fail to launch without reporting an error, leaving the
+// output unwritten; it now throws. A batch of exactly 65535 still runs.
+TEST(ChannelizePoly, CudaBatchLimit)
+{
+  MATX_ENTER_HANDLER();
+  cudaExecutor exec{};
+  using CT = cuda::std::complex<float>;
+  const index_t M = 8, D = 8, L = 32, n = 16, rows = 65535;
+  const index_t T = (n + D - 1) / D;
+  auto h = make_tensor<float>({L});
+  for (index_t k = 0; k < L; k++) { h(k) = std::cos(0.1f * static_cast<float>(k)); }
+
+  auto x = make_tensor<float>({rows, n});
+  for (index_t r = 0; r < rows; r++) {
+    for (index_t i = 0; i < n; i++) {
+      x(r, i) = std::sin(0.01f * static_cast<float>((r % 97 + 1) * i));
+    }
+  }
+  auto y = make_tensor<CT>({rows, T, M});
+  (y = channelize_poly(x, h, M, D)).run(exec);
+  auto x_last = slice<1>(x, {rows - 1, 0}, {matxDropDim, matxEnd});
+  auto y_last = make_tensor<CT>({T, M});
+  (y_last = channelize_poly(x_last, h, M, D)).run(exec);
+  exec.sync();
+  for (index_t t = 0; t < T; t++) {
+    for (index_t c = 0; c < M; c++) {
+      EXPECT_LT(cuda::std::abs(y(rows - 1, t, c) - y_last(t, c)), 1e-4f) << "t=" << t << " c=" << c;
+    }
+  }
+
+  // 256 x 256 = 65536 batches: one over the limit.
+  auto x_over = make_tensor<float>({256, 256, n});
+  auto y_over = make_tensor<CT>({256, 256, T, M});
+  EXPECT_THROW((y_over = channelize_poly(x_over, h, M, D)).run(exec), detail::matxException);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  MATX_EXIT_HANDLER();
+}
+
+// The real-input path stages filtered data in the complex output viewed as
+// twice as many reals with doubled strides, which doubles every offset. It does
+// so only when every row starts at or after the first element and the doubled
+// offsets fit offset_t; otherwise the channelizer allocates a temporary. With a
+// 32-bit offset_t (MATX_BUILD_32_BIT_STRIDES), a 1.2e9-element batch stride
+// does not fit once doubled. The views are never read, so their strides can
+// exceed their allocation.
+TEST(ChannelizePoly, RealScratchViewFitsOffsetRange)
+{
+  MATX_ENTER_HANDLER();
+  using CT = cuda::std::complex<float>;
+  auto store = make_tensor<CT>({64});
+  const index_t shape[3] = {2, 4, 8};
+  const offset_t dense[3] = {32, 8, 1};
+  auto out_dense = make_tensor<CT>(store.Data(), shape, dense);
+  EXPECT_TRUE(detail::cpoly::RealScratchViewFits(out_dense));
+
+  const offset_t wide = 1200000000;  // fits int32; doubled, it does not
+  const offset_t strided[3] = {wide, 8, 1};
+  auto out_wide = make_tensor<CT>(store.Data(), shape, strided);
+  EXPECT_EQ(detail::cpoly::RealScratchViewFits(out_wide),
+            std::in_range<offset_t>(2LL * wide));
+
+  // 64-bit strides in every build, so these views are the same everywhere.
+  using WideStrides = tensor_desc_cr_ds_t<index_t, long long, 3>;
+  // Reversed batches: the last batch starts before the first element. With a
+  // 32-bit offset_t its doubled start (-2147483652) is below INT32_MIN even
+  // though the end of its row is in range.
+  auto out_reversed = make_tensor<CT>(
+      store.Data(), WideStrides{cuda::std::array<index_t, 3>{3, 1, 7},
+                                cuda::std::array<long long, 3>{-536870913LL, 7, 1}});
+  EXPECT_FALSE(detail::cpoly::RealScratchViewFits(out_reversed));
+  // A singleton batch dimension with a huge stride: doubling it would overflow
+  // even a 64-bit offset, so the check must not compute it.
+  auto out_huge = make_tensor<CT>(
+      store.Data(), WideStrides{cuda::std::array<index_t, 3>{1, 4, 8},
+                                cuda::std::array<long long, 3>{1LL << 62, 8, 1}});
+  EXPECT_FALSE(detail::cpoly::RealScratchViewFits(out_huge));
   MATX_EXIT_HANDLER();
 }

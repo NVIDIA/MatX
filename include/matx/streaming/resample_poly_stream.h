@@ -42,6 +42,13 @@
 // subset of the global output grid; each output's filter phase then matches
 // automatically.
 //
+// Batching. An object built with a batch shape runs that many independent
+// streams with a shared filter: segments are [batch..., n], outputs
+// [batch..., count], and the retained history is one [batch..., history]
+// tensor. All streams see the same segment sizes, so the retain length and
+// output window are shared scalars, and each feed()/flush() is one batched
+// resample_poly launch rather than one per stream.
+//
 // Reproducibility note. The streamed outputs match a single one-shot
 // resample_poly to floating-point tolerance, but are not guaranteed
 // bit-for-bit identical. resample_poly selects its kernel from the output
@@ -89,20 +96,42 @@ struct ResamplePolyStreamParams {
  * Resamples an arbitrarily long signal delivered in segments of any (possibly
  * varying) size. The only stream state is a small retained-history buffer; no
  * allocation scales with the segment size. All work runs asynchronously on the
- * executor bound at construction. An object serves one stream at a time and is
- * not thread-safe.
+ * executor bound at construction. An object serves one stream (or, when
+ * batched, one batch of streams) at a time and is not thread-safe.
+ *
+ * @tparam BATCH_RANK Number of leading batch dimensions (0 for a single
+ *   stream). A batched object resamples every stream of its batch shape with
+ *   a shared filter: segments are [batch..., n] and outputs [batch..., count].
  */
-template <typename InType, typename FilterOp, typename Exec>
+template <typename InType, typename FilterOp, typename Exec, int BATCH_RANK = 0>
 class ResamplePolyStream {
+  static_assert(BATCH_RANK >= 0, "ResamplePolyStream: BATCH_RANK must be non-negative");
+  // Rank of segments, outputs, and the retain buffer: batch dims, then time.
+  static constexpr int RANK = BATCH_RANK + 1;
+
 public:
+  /// Shape of the batch dimensions (empty for an unbatched stream)
+  using batch_shape_type = cuda::std::array<index_t, BATCH_RANK>;
+
+  // An unbatched stream needs no batch shape; a batched one must be given its
+  // shape, so omitting it is a compile error rather than an empty batch.
   ResamplePolyStream(const FilterOp &filter,
                            const ResamplePolyStreamParams &params,
                            Exec exec)
-      : exec_(exec)
+    requires (BATCH_RANK == 0)
+      : ResamplePolyStream(filter, params, exec, batch_shape_type{}) {}
+
+  ResamplePolyStream(const FilterOp &filter,
+                           const ResamplePolyStreamParams &params,
+                           Exec exec,
+                           const batch_shape_type &batch_shape)
+      : exec_(exec), batch_shape_(batch_shape)
   {
     static_assert(is_cuda_executor_v<Exec> || is_host_executor_v<Exec>,
         "ResamplePolyStream supports CUDA and host executors");
     static_assert(FilterOp::Rank() == 1, "ResamplePolyStream supports 1D filters");
+    detail::ValidateStreamBatchShape<BATCH_RANK>(batch_shape_,
+        "ResamplePolyStream: each batch extent must be positive");
     if (params.up <= 0 || params.down <= 0) {
       MATX_THROW(matxInvalidParameter,
           "ResamplePolyStream: up and down must be positive");
@@ -138,12 +167,13 @@ public:
     // so the allocation is exactly 2 * history_len(). One allocation, but the
     // retention is double-buffered and ping-pongs between two halves of the buffer.
     history_len_ = H_ + dr_ - 1;
+    // Batched streams get one retain row each: [batch..., 2 * history_len()].
+    const auto retain_shape = detail::StreamBufferShape<BATCH_RANK>(batch_shape_, 2 * history_len_);
     if constexpr (is_cuda_executor_v<Exec>) {
-      make_tensor(retain_buf_, {2 * history_len_}, MATX_ASYNC_DEVICE_MEMORY,
-                  exec_.getStream());
+      make_tensor(retain_buf_, retain_shape, MATX_ASYNC_DEVICE_MEMORY, exec_.getStream());
       make_tensor(filter_, {L_}, MATX_ASYNC_DEVICE_MEMORY, exec_.getStream());
     } else {
-      make_tensor(retain_buf_, {2 * history_len_}, MATX_HOST_MALLOC_MEMORY);
+      make_tensor(retain_buf_, retain_shape, MATX_HOST_MALLOC_MEMORY);
       make_tensor(filter_, {L_}, MATX_HOST_MALLOC_MEMORY);
     }
     // Materialize the filter once. The assignment runs the full operator
@@ -195,15 +225,25 @@ public:
   }
 
   /**
+   * @brief Shape of the batch dimensions given at construction.
+   *
+   * Empty for an unbatched stream. Segments passed to feed() and outputs passed
+   * to feed()/flush() carry these leading dimensions.
+   *
+   * @return Batch shape
+   */
+  const batch_shape_type &batch_shape() const { return batch_shape_; }
+
+  /**
    * @brief Restart the stream for a new input signal.
    *
    * Drops all retained history and clears the end-of-stream state set by
-   * flush().
+   * flush(). A batched object restarts every stream of its batch.
    */
   void reset()
   {
     if (!identity()) {
-      (retain_buf_ = zeros<InType>({retain_buf_.Size(0)})).run(exec_);
+      (retain_buf_ = zeros<InType>(retain_buf_.Shape())).run(exec_);
     }
     retain_len_ = 0;
     retain_buf_ind_ = 0;
@@ -218,33 +258,41 @@ public:
    * the per-call count varies with the resampling ratio and segment size (it can
    * be zero). When up == down (after reducing by their gcd), resample_poly is a
    * copy of its input, so each call writes the segment unchanged and returns its
-   * length. Outputs are written to the front of `out`; the return value is the
-   * number written. Consume `slice(out, {0}, {count})` (the produced region)
-   * before reusing `out`. Runs asynchronously on the object's executor. Throws
-   * matxInvalidParameter if called after flush(). Use reset() to start a new
-   * stream.
+   * length. Outputs are written to the front of `out`'s last dimension, and the
+   * return value is the number written. Consume the produced region,
+   * `slice(out, {0}, {count})`, before reusing `out`. For a batched object with
+   * a batch of B streams, the produced region is `slice(out, {0, 0}, {B, count})`.
    *
-   * @tparam InOp 1D input operator type (deduced)
-   * @tparam OutTensor 1D output tensor type (deduced)
-   * @param new_samples New signal samples (1D, non-empty). Any MatX operator
-   *   is accepted and its lifecycle is run each call. A transform-valued
-   *   segment (e.g. ifft(...)) therefore works but allocates and evaluates a
-   *   per-call temporary; for hot streaming loops prefer a directly-evaluable
-   *   segment (a tensor, view, or generator) or materialize once and reuse.
-   * @param out Output buffer with last-dim size >= max_output(input_segment_size);
-   *   throws matxInvalidSize if smaller than the produced count
-   * @return Number of outputs written to the front of `out` (may be 0). A
-   *   zero-length slice is not valid, so create and use `slice(out, {0}, {count})`
-   *   only when count > 0.
+   * Runs asynchronously on the object's executor. Throws matxInvalidParameter
+   * if called after flush(). Use reset() to start a new stream.
+   *
+   * @tparam InOp Input operator type (deduced)
+   * @tparam OutTensor Output tensor type (deduced)
+   * @param new_samples New signal samples (non-empty), 1D or, for a batched
+   *   object, [batch..., n] with the construction batch shape. Any MatX
+   *   operator is accepted and its lifecycle is run each call. A
+   *   transform-valued segment (e.g. ifft(...)) therefore works but allocates
+   *   and evaluates a per-call temporary; for hot streaming loops prefer a
+   *   directly-evaluable segment (a tensor, view, or generator) or materialize
+   *   once and reuse.
+   * @param out Output buffer with last-dim size >= max_output(input_segment_size)
+   *   and, for a batched object, the construction batch shape; throws
+   *   matxInvalidSize if smaller than the produced count or if its batch shape
+   *   differs
+   * @return Number of outputs written to the front of `out`, which may be 0.
+   *   A zero-length slice is not valid, so slice out the produced region only
+   *   when count > 0.
    */
   template <typename InOp, typename OutTensor>
   index_t feed(const InOp &new_samples, OutTensor &out)
   {
-    static_assert(InOp::Rank() == 1, "ResamplePolyStream::feed expects a 1D segment");
+    static_assert(InOp::Rank() == RANK,
+        "ResamplePolyStream::feed expects a 1D segment, or [batch..., n] for a batched stream");
     static_assert(cuda::std::is_same_v<typename InOp::value_type, InType>,
         "ResamplePolyStream::feed: input operator value_type must match the stream's "
         "InType (wrap the input in an explicit cast operator to convert)");
-    static_assert(OutTensor::Rank() == 1, "ResamplePolyStream::feed expects 1D output");
+    static_assert(OutTensor::Rank() == RANK,
+        "ResamplePolyStream::feed expects 1D output, or [batch..., count] for a batched stream");
     static_assert(is_tensor_v<OutTensor>,
         "ResamplePolyStream::feed: output must be a tensor or tensor view (writable, "
         "storage-backed); a transform or expression operator cannot be an output");
@@ -252,19 +300,23 @@ public:
       MATX_THROW(matxInvalidParameter,
           "ResamplePolyStream::feed: stream already flushed; call reset() first");
     }
-    const index_t nl = new_samples.Size(InOp::Rank() - 1);
+    detail::CheckStreamBatchShape<BATCH_RANK>(new_samples, batch_shape_,
+        "ResamplePolyStream::feed: segment batch dimensions must match the stream's batch shape");
+    detail::CheckStreamBatchShape<BATCH_RANK>(out, batch_shape_,
+        "ResamplePolyStream::feed: output batch dimensions must match the stream's batch shape");
+    const index_t nl = new_samples.Size(RANK - 1);
     MATX_ASSERT_STR(nl > 0, matxInvalidSize, "ResamplePolyStream::feed: empty segment");
 
     if (identity()) {
       // up == down: resample_poly copies its input, so every sample is an
       // output as soon as it arrives. Copy via exec_.Exec, not run(), so the
       // guard owns the segment's lifecycle (as below).
-      if (out.Size(OutTensor::Rank() - 1) < nl) {
+      if (out.Size(RANK - 1) < nl) {
         MATX_THROW(matxInvalidSize,
             "ResamplePolyStream: output buffer smaller than the produced count");
       }
       detail::SegmentLifecycleGuard<InOp, Exec> segment_guard(new_samples, exec_);
-      auto copy = (slice(out, {0}, {nl}) = new_samples);
+      auto copy = (detail::SliceLastDim(out, 0, nl) = new_samples);
       exec_.Exec(copy);
       return nl;
     }
@@ -275,13 +327,13 @@ public:
     // New retain is written into the other ping-pong half (disjoint from the
     // half the concat buffer reads), so no aliasing.
     const index_t nxt = (1 - retain_buf_ind_) * history_len_;
-    auto next_retain = slice(retain_buf_, {nxt}, {nxt + retain_len_next});
+    auto next_retain = detail::SliceLastDim(retain_buf_, nxt, nxt + retain_len_next);
 
     // Validate the output before running the segment's lifecycle. The count
     // depends only on sizes, not segment data, so an undersized buffer throws
     // here -- before any segment temporary is allocated or filled.
     const auto plan = resample_plan(buf_len, /*is_flush=*/false, nl);
-    if (out.Size(OutTensor::Rank() - 1) < plan.cnt) {
+    if (out.Size(RANK - 1) < plan.cnt) {
       MATX_THROW(matxInvalidSize,
           "ResamplePolyStream: output buffer smaller than the produced count");
     }
@@ -296,7 +348,7 @@ public:
 
     if (retain_len_ == 0) {
       if (plan.cnt > 0) { resample_fir(new_samples, plan.lo, plan.cnt, out); }
-      auto new_tail = slice(new_samples, {nl - retain_len_next}, {nl});
+      auto new_tail = detail::SliceLastDim(new_samples, nl - retain_len_next, nl);
       auto retain_copy = (next_retain = new_tail);
       exec_.Exec(retain_copy);
     } else {
@@ -305,8 +357,8 @@ public:
         detail::VisitStreamBuffer<Exec>(retain, new_samples,
             [&](const auto &in) { resample_fir(in, plan.lo, plan.cnt, out); });
       }
-      auto buf = concat(0, retain, new_samples);
-      auto buf_tail = slice(buf, {buf_len - retain_len_next}, {buf_len});
+      auto buf = concat(RANK - 1, retain, new_samples);
+      auto buf_tail = detail::SliceLastDim(buf, buf_len - retain_len_next, buf_len);
       auto retain_copy = (next_retain = buf_tail);
       exec_.Exec(retain_copy);
     }
@@ -325,22 +377,28 @@ public:
    * the trailing outputs and ends the stream. Subsequent calls return 0, and
    * feed() throws until reset() starts a new stream. A flush() that throws (for
    * example, an undersized output buffer) does not end the stream and can be
-   * retried. Runs asynchronously on the object's executor.
+   * retried. Runs asynchronously on the object's executor. A batched object
+   * flushes every stream of its batch.
    *
-   * @tparam OutTensor 1D output tensor type (deduced)
-   * @param out Output buffer with last-dim size >= max_output(input_segment_size);
-   *   throws matxInvalidSize if smaller than the produced count
-   * @return Number of outputs written to the front of `out` (may be 0). A
-   *   zero-length slice is not valid, so create and use `slice(out, {0}, {count})`
-   *   only when count > 0.
+   * @tparam OutTensor Output tensor type (deduced)
+   * @param out Output buffer with last-dim size >= max_output(input_segment_size)
+   *   and, for a batched object, the construction batch shape; throws
+   *   matxInvalidSize if smaller than the produced count or if its batch shape
+   *   differs
+   * @return Number of outputs written to the front of `out`, which may be 0.
+   *   A zero-length slice is not valid, so slice out the produced region (as
+   *   for feed()) only when count > 0.
    */
   template <typename OutTensor>
   index_t flush(OutTensor &out)
   {
-    static_assert(OutTensor::Rank() == 1, "ResamplePolyStream::flush expects 1D output");
+    static_assert(OutTensor::Rank() == RANK,
+        "ResamplePolyStream::flush expects 1D output, or [batch..., count] for a batched stream");
     static_assert(is_tensor_v<OutTensor>,
         "ResamplePolyStream::flush: output must be a tensor or tensor view (writable, "
         "storage-backed); a transform or expression operator cannot be an output");
+    detail::CheckStreamBatchShape<BATCH_RANK>(out, batch_shape_,
+        "ResamplePolyStream::flush: output batch dimensions must match the stream's batch shape");
     if (flushed_ || retain_len_ == 0) {
       flushed_ = true;
       return index_t(0);
@@ -350,7 +408,7 @@ public:
     // end-of-stream so a failed flush() (e.g. an undersized buffer) can be
     // retried.
     const auto plan = resample_plan(retain_len_, /*is_flush=*/true, 0);
-    if (out.Size(OutTensor::Rank() - 1) < plan.cnt) {
+    if (out.Size(RANK - 1) < plan.cnt) {
       MATX_THROW(matxInvalidSize,
           "ResamplePolyStream: output buffer smaller than the produced count");
     }
@@ -371,12 +429,12 @@ private:
     return (r < 0) ? (r + m) : r;
   }
 
-  // View of the active retain half:
+  // View of the active retain half (of every batch row):
   // [retain_buf_ind_*history_len_, retain_buf_ind_*history_len_ + retain_len_).
   auto cur_retain() const
   {
     const index_t base = retain_buf_ind_ * history_len_;
-    return slice(retain_buf_, {base}, {base + retain_len_});
+    return detail::SliceLastDim(retain_buf_, base, base + retain_len_);
   }
 
   // Compute the output window this call owns (start index lo and count cnt)
@@ -409,13 +467,14 @@ private:
   }
 
   // Run one-shot resample_poly over `buf`, writing outputs [lo, lo+cnt) of the
-  // full grid into the first cnt elements of `out`. `out` must already be
+  // full grid into the first cnt elements of `out` (of each batch row: the
+  // resampler batches over the leading dimensions). `out` must already be
   // validated to hold cnt (see resample_plan); cnt must be > 0. Not used for
   // up == down, which feed() passes straight through.
   template <typename BufOp, typename OutTensor>
   void resample_fir(const BufOp &buf, index_t lo, index_t cnt, OutTensor &out)
   {
-    auto os = slice(out, {0}, {cnt});
+    auto os = detail::SliceLastDim(out, 0, cnt);
     if constexpr (is_cuda_executor_v<Exec>) {
       detail::matxResamplePoly1DInternal(os, buf, filter_, ur_, dr_, exec_.getStream(), lo);
     } else {
@@ -430,7 +489,9 @@ private:
   index_t ur_, dr_;       // reduced factors (up/gcd, down/gcd) for phase math
   index_t H_;             // history = floor((L-1)/ur)
   index_t history_len_;   // max retain length == per-half retain capacity
-  matx::tensor_t<InType, 1> retain_buf_; // one alloc, two ping-pong halves
+  batch_shape_type batch_shape_; // leading dims of segments, outputs, and the retain
+  // One alloc, two ping-pong halves along the last dim (one row per batch stream)
+  matx::tensor_t<InType, RANK> retain_buf_;
   index_t retain_len_ = 0; // current retained length (encodes phase alignment)
   int retain_buf_ind_ = 0; // active ping-pong half of retain_buf_ (0 or 1)
   bool flushed_ = false;   // end-of-stream reached; cleared by reset()
@@ -496,6 +557,67 @@ auto make_resample_poly_stream(const FilterOp &filter,
                                Exec exec = {})
 {
   return ResamplePolyStream<InType, FilterOp, Exec>(filter, params, exec);
+}
+
+/**
+ * @brief Create a batched streaming polyphase resampler object.
+ *
+ * Same as the unbatched make_resample_poly_stream(), but the object resamples a
+ * batch of independent streams, each with the same filter and
+ * ratio. Segments passed to @ref matx::ResamplePolyStream::feed "feed()" are
+ * shaped [batch_shape..., n] and outputs [batch_shape..., >= max_output(n)];
+ * every stream of the batch receives n new samples per call, and each call
+ * returns one count that applies to every stream. Each call runs one batched
+ * resample_poly over the whole batch rather than one per stream, and the
+ * streamed result of each batch row equals a one-shot `resample_poly` over that
+ * row's concatenated signal. The retain buffer holds one history row per
+ * stream.
+ *
+ * Example, resampling 8 channels:
+ * @code
+ * auto rs = make_resample_poly_stream<float>(h, {.up = 3, .down = 2}, {8}, exec);
+ * auto out = make_tensor<float>({8, rs.max_output(chunk)});
+ * index_t cnt = rs.feed(segment_8xchunk, out);   // out[:, 0:cnt] is new output
+ * @endcode
+ *
+ * @tparam InType Sample type of the input streams (as in make_tensor<T>)
+ * @tparam FilterOp Type of the filter operator (deduced)
+ * @tparam BATCH_RANK Number of batch dimensions (deduced from batch_shape)
+ * @tparam Exec Executor type (CUDA or host; deduced from exec)
+ * @param filter FIR prototype filter (1D, length >= 1), shared by every stream;
+ *   see the unbatched overload
+ * @param params Stream parameters; see ResamplePolyStreamParams
+ * @param batch_shape Extents of the leading batch dimensions (each positive)
+ * @param exec Executor bound to this stream's lifetime; see the unbatched
+ *   overload. Unlike there, it is required: a braced third argument without
+ *   it, such as `{0}`, selects the unbatched overload and constructs its
+ *   executor.
+ * @return A batched streaming object with the same interface as the unbatched
+ *   object
+ */
+template <typename InType, typename FilterOp, int BATCH_RANK, typename Exec = cudaExecutor>
+auto make_resample_poly_stream(const FilterOp &filter,
+                               const ResamplePolyStreamParams &params,
+                               const index_t (&batch_shape)[BATCH_RANK],
+                               Exec exec)
+{
+  return ResamplePolyStream<InType, FilterOp, Exec, BATCH_RANK>(
+      filter, params, exec, detail::to_array(batch_shape));
+}
+
+/**
+ * @brief Create a batched streaming polyphase resampler object, with the batch
+ * shape given as a cuda::std::array; otherwise the same as the overload taking
+ * a braced list.
+ */
+template <typename InType, typename FilterOp, size_t BATCH_RANK, typename Exec = cudaExecutor>
+auto make_resample_poly_stream(const FilterOp &filter,
+                               const ResamplePolyStreamParams &params,
+                               const cuda::std::array<index_t, BATCH_RANK> &batch_shape,
+                               Exec exec = {})
+{
+  return ResamplePolyStream<InType, FilterOp, Exec, static_cast<int>(BATCH_RANK)>(
+      filter, params, exec, batch_shape);
 }
 
 } // namespace matx

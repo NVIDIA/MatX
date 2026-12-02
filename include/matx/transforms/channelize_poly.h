@@ -36,8 +36,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <type_traits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "matx/core/device_attributes.h"
@@ -55,6 +57,41 @@ namespace matx {
 namespace detail {
 namespace cpoly {
 
+// Largest batch (product of the input's batch dimensions) the CUDA kernels can
+// launch: the batch is the grid's z dimension, whose limit is 65535.
+constexpr index_t MaxCudaBatches = 65535;
+
+// Whether a complex output with unit last-dim stride can be viewed as twice as
+// many reals with every stride doubled (the R2C path's scratch view in
+// ExecutePlan). Doubling also doubles every offset. The outer strides must be
+// non-negative, so every row starts at or after the first element, and each
+// doubled stride and the end of the last row must fit offset_t; with a 32-bit
+// offset_t, an output spanning more than 2^30 complex elements does not. Each
+// bound is checked before it is computed, so nothing here overflows.
+template <typename OutType>
+inline bool RealScratchViewFits(const OutType &out)
+{
+  constexpr int RANK = OutType::Rank();
+  constexpr long long max_offset = static_cast<long long>(std::numeric_limits<offset_t>::max());
+  const long long row = static_cast<long long>(out.Size(RANK - 1));
+  if (row > max_offset / 2) {
+    return false;
+  }
+  long long span = 2 * row;  // end of the last row, in reals; stays <= max_offset
+  for (int d = 0; d < RANK - 1; d++) {
+    const long long stride = static_cast<long long>(out.Stride(d));
+    if (stride < 0 || stride > max_offset / 2) {
+      return false;
+    }
+    const long long step = 2 * stride;
+    const long long extent = static_cast<long long>(out.Size(d)) - 1;
+    if (step != 0 && extent > (max_offset - span) / step) {
+      return false;
+    }
+    span += extent * step;
+  }
+  return true;
+}
 
 // Number of output samples per channel per iteration for the kernel that stores
 // the input data in shared memory. Ideally, this value would be determined dynamically
@@ -1140,29 +1177,38 @@ inline void ExecutePlan(
     std::fill_n(stop_dims, OUT_RANK, matxEnd);
 
     // The first kernel below needs a buffer of type input_t (known to be real in this constexpr
-    // branch) into which we store filtered data prior to the real-to-complex FFT. If the output
-    // buffer is contiguous, then we use an aliased tensor view of type input_t for that buffer
-    // where the last dimension is twice as large (because input_t is real and output_t is complex).
-    // We then use a slice to maintain the expected dimensions. If the output buffer is not
-    // contiguous, then we async allocate a temporary buffer. There is one caveat with this
-    // allocate: the batched fft implementation currently requires that all input pointers must be
-    // aligned to the corresponding complex type, which cannot be guaranteed to always be true for a
-    // real-valued tensor. This was not an issue for the reused output buffer because the output
-    // tensor is complex-valued, so we always have an even stride from one batch to the next. As a
-    // temporary workaround for the FFT alignment issue, we add one channel in the odd-channel case
-    // and use a slice to create a tensor view of only [0, num_channels-1]. This guarantees that we
-    // always stride by an even number of elements from one batch to the next while exposing a
-    // tensor view of appropriate dimensions.
+    // branch) into which we store filtered data prior to the real-to-complex FFT. If the output's
+    // last dimension has unit stride, then we use an aliased tensor view of type input_t for that
+    // buffer: each complex row becomes twice as many reals (because input_t is real and output_t is
+    // complex), and every outer stride doubles, so the view keeps the output's layout. That
+    // includes gaps between batches, as in a reused streaming frame sliced to fewer rows than it
+    // holds, so such outputs need no temporary. We then use a slice to maintain the expected
+    // dimensions. Otherwise, or if the doubled offsets would not fit offset_t (see
+    // RealScratchViewFits), we async allocate a temporary buffer. There is one caveat with this
+    // allocation: the batched fft implementation currently requires that all input pointers must
+    // be aligned to the corresponding complex type, which cannot be guaranteed to always be true
+    // for a real-valued tensor. This is not an issue for the reused output buffer because its
+    // doubled strides are always even. As a temporary workaround for the FFT alignment issue, we
+    // add one channel in the odd-channel case and use a slice to create a tensor view of only
+    // [0, num_channels-1]. This guarantees that we always stride by an even number of elements from
+    // one batch to the next while exposing a tensor view of appropriate dimensions.
     using post_filter_t = typename inner_op_type_t<output_t>::type;
     auto fft_in_slice = [&out, &start_dims, &stop_dims, num_channels, stream]() -> auto {
-        auto fft_in_shape = out.Shape();
-        if (out.IsContiguous()) {
+        if (out.Stride(OUT_RANK - 1) == 1 && RealScratchViewFits(out)) {
+          index_t fft_in_shape[OUT_RANK];
+          offset_t fft_in_strides[OUT_RANK];
+          for (int d = 0; d < OUT_RANK; d++) {
+            fft_in_shape[d] = out.Size(d);
+            fft_in_strides[d] = 2 * static_cast<offset_t>(out.Stride(d));
+          }
           fft_in_shape[OUT_RANK-1] *= 2;
+          fft_in_strides[OUT_RANK-1] = 1;
           auto fft_in = make_tensor<post_filter_t>(
-              reinterpret_cast<post_filter_t*>(out.Data()), fft_in_shape);
+              reinterpret_cast<post_filter_t*>(out.Data()), fft_in_shape, fft_in_strides);
           stop_dims[OUT_RANK-1] = num_channels;
           return slice<OUT_RANK>(fft_in, start_dims, stop_dims);
         } else {
+          auto fft_in_shape = out.Shape();
           if (num_channels % 2 == 1) {
             fft_in_shape[OUT_RANK-1]++;
             stop_dims[OUT_RANK-1] = num_channels;
@@ -1243,6 +1289,16 @@ inline void channelize_poly_impl(OutType out, const InType &in, const FilterType
   // An empty signal, batch dimension, or output window leaves nothing to compute.
   if (TotalSize(out) == 0) {
     return;
+  }
+
+  // The CUDA filter kernels put the batch in grid.z, which allows at most 65535
+  // blocks. We should handle larger batches by splitting across more dimensions
+  // or iterating, but for now reject batches for which grid.z would be too large.
+  const index_t num_batches = TotalSize(in) / in.Size(InputOp::Rank() - 1);
+  if (num_batches > detail::cpoly::MaxCudaBatches) {
+    MATX_THROW(matxInvalidSize,
+        "channelize_poly: CUDA executors support at most 65535 batches (the product of "
+        "the input's batch dimensions)");
   }
 
   const auto attrs = detail::cpoly::GetDeviceInfo();

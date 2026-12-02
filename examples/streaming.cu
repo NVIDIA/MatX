@@ -43,11 +43,14 @@
 // Usage:
 //   streaming [--op conv1d|resample_poly|channelize_poly]
 //             [--n <samples>] [--filter <taps>] [--chunk <size>]
+//             [--batch <B>]
 //             [--up <U>] [--down <D>]                (resample_poly)
 //             [--channels <M>] [--decim <D>]         (channelize_poly)
 //
 // All three ops (conv1d, resample_poly, channelize_poly) stream through their
 // make_*_stream object and verify against a one-shot call over the whole input.
+// With --batch B > 1, each op instead streams B independent signals through
+// one batched object, which processes every stream in each call.
 
 #include "matx.h"
 
@@ -55,6 +58,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include <cuda/std/complex>
@@ -62,6 +66,17 @@
 using namespace matx;
 
 namespace {
+
+// The larger of a running maximum and x, keeping NaN. std::max(running, NaN)
+// returns running (every comparison with NaN is false), which would let NaN
+// output pass the checks below as zero error.
+float nan_max(float running, float x)
+{
+  if (std::isnan(running) || std::isnan(x)) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  return std::max(running, x);
+}
 
 enum class StreamOp { Conv1D, ResamplePoly, ChannelizePoly };
 
@@ -74,6 +89,7 @@ struct Args {
   index_t down = 2;       // resample_poly downsample factor
   index_t channels = 8;   // channelize_poly number of channels (M)
   index_t decim = 4;      // channelize_poly decimation factor (D)
+  index_t batch = 1;      // number of independent streams processed together
 };
 
 [[noreturn]] void usage(const char *prog)
@@ -81,6 +97,7 @@ struct Args {
   std::printf(
       "Usage: %s [--op conv1d|resample_poly|channelize_poly]\n"
       "          [--n <samples>] [--filter <taps>] [--chunk <size>]\n"
+      "          [--batch <B>]\n"
       "          [--up <U>] [--down <D>]           (resample_poly)\n"
       "          [--channels <M>] [--decim <D>]    (channelize_poly)\n",
       prog);
@@ -112,12 +129,15 @@ Args parse_args(int argc, char **argv)
       a.channels = static_cast<index_t>(std::stoll(need(i)));
     } else if (!std::strcmp(argv[i], "--decim")) {
       a.decim = static_cast<index_t>(std::stoll(need(i)));
+    } else if (!std::strcmp(argv[i], "--batch")) {
+      a.batch = static_cast<index_t>(std::stoll(need(i)));
     } else {
       usage(argv[0]);
     }
   }
   if (a.n <= 0 || a.filter_len <= 0 || a.chunk <= 0 || a.up <= 0 ||
-      a.down <= 0 || a.channels <= 0 || a.decim <= 0 || a.decim > a.channels) {
+      a.down <= 0 || a.channels <= 0 || a.decim <= 0 || a.decim > a.channels ||
+      a.batch <= 0) {
     std::printf("Invalid argument value(s): all sizes/factors must be positive "
                 "and decim <= channels\n");
     usage(argv[0]);
@@ -232,8 +252,105 @@ void run_conv1d(const Args &a, cudaExecutor &exec)
   // Verify the reassembled stream against the one-shot reference.
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t i = 0; i < N; ++i) {
-    max_abs = std::max(max_abs, std::fabs(ref(i)));
-    max_err = std::max(max_err, std::fabs(full(i) - ref(i)));
+    max_abs = nan_max(max_abs, std::fabs(ref(i)));
+    max_err = nan_max(max_err, std::fabs(full(i) - ref(i)));
+  }
+  const float rel = max_err / (1.0f + max_abs);
+  const bool ok = rel < 1e-4f;
+  std::printf("  max_err=%.3e  max_abs=%.3e  rel=%.3e  -> %s\n",
+              max_err, max_abs, rel, ok ? "MATCH" : "MISMATCH");
+}
+
+// ---------------------------------------------------------------------------
+// Batched conv1d streaming demo
+// ---------------------------------------------------------------------------
+// B independent signals filtered by one batched object with a shared filter:
+// each feed() takes a [B, n] segment, filters every row in a single call, and
+// writes [B, count] outputs. Checked against a one-shot conv1d over the whole
+// [B, N] input, which batches over the leading dimension.
+void run_conv1d_batched(const Args &a, cudaExecutor &exec)
+{
+  using T = float;
+  const index_t B = a.batch, N = a.n, L = a.filter_len;
+
+  std::printf("op=conv1d  batch=%lld  N=%lld  filter=%lld  chunk=%lld\n",
+              (long long)B, (long long)N, (long long)L, (long long)a.chunk);
+
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; ++k) {
+    h(k) = std::cos(0.15f * static_cast<float>(k)) *
+           std::exp(-0.03f * static_cast<float>(k)) / static_cast<float>(L);
+  }
+  // Each row is a different signal.
+  auto sig = make_tensor<T>({B, N});
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t i = 0; i < N; ++i) {
+      const float t = static_cast<float>(i);
+      sig(b, i) = std::sin(0.05f * (1.0f + 0.1f * static_cast<float>(b)) * t) +
+                  0.5f * std::sin(0.23f * t) + 1e-4f * t;
+    }
+  }
+
+  auto ref = make_tensor<T>({B, N});
+  (ref = conv1d(sig, h, MATX_C_MODE_SAME)).run(exec);
+
+  // example-begin conv1d_stream-3
+  // One object for B streams: the batch shape follows the parameters.
+  auto conv_stream = make_conv1d_stream<T>(h, {.mode = MATX_C_MODE_SAME}, {B}, exec);
+  auto output_frame = make_tensor<T>({B, conv_stream.max_output(a.chunk)});
+  // example-end conv1d_stream-3
+  auto full = make_tensor<T>({B, N});
+
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  exec.sync();
+  cudaEventRecord(start, exec.getStream());
+
+  // example-begin conv1d_stream-4
+  index_t off = 0, nchunks = 0;
+  for (index_t g = 0; g < N; g += a.chunk) {
+    const index_t in_length = std::min(a.chunk, N - g);
+    auto in_chunk = slice(sig, {0, g}, {B, g + in_length}); // [B, in_length]
+    const index_t cnt = conv_stream.feed(in_chunk, output_frame); // per stream
+
+    // For real applications, consume slice(output_frame, {0, 0}, {B, cnt}) here
+
+    // For validation only, copy the frame into the full-length buffer.
+    if (cnt > 0) {
+      (slice(full, {0, off}, {B, off + cnt}) = slice(output_frame, {0, 0}, {B, cnt})).run(exec);
+    }
+    off += cnt;
+    ++nchunks;
+  }
+  const index_t tcnt = conv_stream.flush(output_frame);
+  if (tcnt > 0) {
+    (slice(full, {0, off}, {B, off + tcnt}) = slice(output_frame, {0, 0}, {B, tcnt})).run(exec);
+  }
+  off += tcnt;
+  // example-end conv1d_stream-4
+
+  cudaEventRecord(stop, exec.getStream());
+  exec.sync();
+  float ms = 0.0f;
+  cudaEventElapsedTime(&ms, start, stop);
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+
+  std::printf("  streamed %lld x %lld samples in %lld chunks + flush (%.3f ms)\n",
+              (long long)B, (long long)off, (long long)nchunks, ms);
+  if (off != N) {
+    std::printf("  emitted %lld outputs per stream, expected %lld -> MISMATCH\n",
+                (long long)off, (long long)N);
+    return;
+  }
+
+  float max_abs = 0.0f, max_err = 0.0f;
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t i = 0; i < N; ++i) {
+      max_abs = nan_max(max_abs, std::fabs(ref(b, i)));
+      max_err = nan_max(max_err, std::fabs(full(b, i) - ref(b, i)));
+    }
   }
   const float rel = max_err / (1.0f + max_abs);
   const bool ok = rel < 1e-4f;
@@ -327,8 +444,107 @@ void run_resample(const Args &a, cudaExecutor &exec)
 
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t i = 0; i < M; ++i) {
-    max_abs = std::max(max_abs, std::fabs(ref(i)));
-    max_err = std::max(max_err, std::fabs(full(i) - ref(i)));
+    max_abs = nan_max(max_abs, std::fabs(ref(i)));
+    max_err = nan_max(max_err, std::fabs(full(i) - ref(i)));
+  }
+  const float rel = max_err / (1.0f + max_abs);
+  const bool ok = rel < 1e-4f;
+  std::printf("  max_err=%.3e  max_abs=%.3e  rel=%.3e  -> %s\n",
+              max_err, max_abs, rel, ok ? "MATCH" : "MISMATCH");
+}
+
+// ---------------------------------------------------------------------------
+// Batched resample_poly streaming demo
+// ---------------------------------------------------------------------------
+// B independent signals (e.g. B receiver channels) resampled by one batched
+// object: each feed() takes a [B, n] segment, resamples every row in a single
+// call, and writes [B, count] outputs. Checked against a one-shot resample_poly
+// over the whole [B, N] input, which batches over the leading dimension.
+void run_resample_batched(const Args &a, cudaExecutor &exec)
+{
+  using T = float;
+  const index_t B = a.batch, N = a.n, L = a.filter_len, up = a.up, down = a.down;
+  const index_t M = (N * up + down - 1) / down; // outputs per stream
+
+  std::printf("op=resample_poly  batch=%lld  N=%lld  up=%lld down=%lld  filter=%lld  chunk=%lld\n",
+              (long long)B, (long long)N, (long long)up, (long long)down,
+              (long long)L, (long long)a.chunk);
+
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; ++k) {
+    h(k) = std::cos(0.12f * static_cast<float>(k)) *
+           std::exp(-0.02f * static_cast<float>(k)) / static_cast<float>(L);
+  }
+  // Each row is a different signal.
+  auto sig = make_tensor<T>({B, N});
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t i = 0; i < N; ++i) {
+      const float t = static_cast<float>(i);
+      sig(b, i) = std::sin(0.05f * (1.0f + 0.1f * static_cast<float>(b)) * t) +
+                  0.4f * std::sin(0.2f * t) + 1e-4f * t;
+    }
+  }
+
+  auto ref = make_tensor<T>({B, M});
+  (ref = resample_poly(sig, h, up, down)).run(exec);
+
+  // example-begin resample_poly_stream-3
+  // One object for B streams: the batch shape follows the parameters.
+  auto resample_stream = make_resample_poly_stream<T>(h, {.up = up, .down = down}, {B}, exec);
+  auto output_frame = make_tensor<T>({B, resample_stream.max_output(a.chunk)});
+  // example-end resample_poly_stream-3
+  auto full = make_tensor<T>({B, M});
+
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  exec.sync();
+  cudaEventRecord(start, exec.getStream());
+
+  // example-begin resample_poly_stream-4
+  index_t off = 0, nchunks = 0;
+  for (index_t g = 0; g < N; g += a.chunk) {
+    const index_t in_length = std::min(a.chunk, N - g);
+    auto in_chunk = slice(sig, {0, g}, {B, g + in_length}); // [B, in_length]
+    const index_t cnt = resample_stream.feed(in_chunk, output_frame); // per stream
+
+    // For real applications, consume slice(output_frame, {0, 0}, {B, cnt}) here
+
+    // For validation only, copy the frame into the full-length buffer.
+    if (cnt > 0) {
+      (slice(full, {0, off}, {B, off + cnt}) = slice(output_frame, {0, 0}, {B, cnt})).run(exec);
+    }
+    off += cnt;
+    ++nchunks;
+  }
+  const index_t tcnt = resample_stream.flush(output_frame);
+  if (tcnt > 0) {
+    (slice(full, {0, off}, {B, off + tcnt}) = slice(output_frame, {0, 0}, {B, tcnt})).run(exec);
+  }
+  off += tcnt;
+  // example-end resample_poly_stream-4
+
+  cudaEventRecord(stop, exec.getStream());
+  exec.sync();
+  float ms = 0.0f;
+  cudaEventElapsedTime(&ms, start, stop);
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+
+  std::printf("  streamed %lld x %lld -> %lld x %lld samples in %lld chunks + flush (%.3f ms)\n",
+              (long long)B, (long long)N, (long long)B, (long long)off, (long long)nchunks, ms);
+  if (off != M) {
+    std::printf("  emitted %lld outputs per stream, expected %lld -> MISMATCH\n",
+                (long long)off, (long long)M);
+    return;
+  }
+
+  float max_abs = 0.0f, max_err = 0.0f;
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t i = 0; i < M; ++i) {
+      max_abs = nan_max(max_abs, std::fabs(ref(b, i)));
+      max_err = nan_max(max_err, std::fabs(full(b, i) - ref(b, i)));
+    }
   }
   const float rel = max_err / (1.0f + max_abs);
   const bool ok = rel < 1e-4f;
@@ -428,8 +644,115 @@ void run_channelize(const Args &a, cudaExecutor &exec)
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t t = 0; t < T_blocks; ++t) {
     for (index_t c = 0; c < M; ++c) {
-      max_abs = std::max(max_abs, cuda::std::abs(ref(t, c)));
-      max_err = std::max(max_err, cuda::std::abs(full(t, c) - ref(t, c)));
+      max_abs = nan_max(max_abs, cuda::std::abs(ref(t, c)));
+      max_err = nan_max(max_err, cuda::std::abs(full(t, c) - ref(t, c)));
+    }
+  }
+  const float rel = max_err / (1.0f + max_abs);
+  const bool ok = rel < 1e-4f;
+  std::printf("  max_err=%.3e  max_abs=%.3e  rel=%.3e  -> %s\n",
+              max_err, max_abs, rel, ok ? "MATCH" : "MISMATCH");
+}
+
+// ---------------------------------------------------------------------------
+// Batched channelize_poly streaming demo
+// ---------------------------------------------------------------------------
+// B independent signals (e.g. B antennas) channelized by one batched object:
+// each feed() takes a [B, n] segment and writes [B, cnt, M] blocks, so the
+// blocks are the second-to-last dimension. Checked against a one-shot
+// channelize_poly over the whole [B, N] input.
+void run_channelize_batched(const Args &a, cudaExecutor &exec)
+{
+  using T = float;                     // real input / filter
+  using CT = cuda::std::complex<float>; // complex channelizer output
+  const index_t B = a.batch, N = a.n, L = a.filter_len, M = a.channels, D = a.decim;
+  const index_t T_blocks = (N + D - 1) / D; // output blocks per stream = ceil(N/D)
+
+  std::printf("op=channelize_poly  batch=%lld  N=%lld  channels=%lld decim=%lld  filter=%lld  chunk=%lld\n",
+              (long long)B, (long long)N, (long long)M, (long long)D,
+              (long long)L, (long long)a.chunk);
+
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; ++k) {
+    h(k) = std::cos(0.11f * static_cast<float>(k)) *
+           std::exp(-0.004f * static_cast<float>(k)) / static_cast<float>(L);
+  }
+  // Each row is a different signal.
+  auto sig = make_tensor<T>({B, N});
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t i = 0; i < N; ++i) {
+      const float t = static_cast<float>(i);
+      sig(b, i) = std::sin(0.05f * (1.0f + 0.1f * static_cast<float>(b)) * t) +
+                  0.4f * std::sin(0.2f * t) + 1e-4f * t;
+    }
+  }
+
+  // One-shot reference: [B, blocks, channels].
+  auto ref = make_tensor<CT>({B, T_blocks, M});
+  (ref = channelize_poly(sig, h, M, D)).run(exec);
+
+  // example-begin channelize_poly_stream-3
+  // One object for B streams: the batch shape follows the parameters.
+  auto channelize_stream = make_channelize_poly_stream<T>(
+      h, {.num_channels = M, .decimation_factor = D}, {B}, exec);
+  auto output_frame = make_tensor<CT>({B, channelize_stream.max_output(a.chunk), M});
+  // example-end channelize_poly_stream-3
+  auto full = make_tensor<CT>({B, T_blocks, M});
+
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  exec.sync();
+  cudaEventRecord(start, exec.getStream());
+
+  // example-begin channelize_poly_stream-4
+  index_t off = 0, nchunks = 0;
+  for (index_t g = 0; g < N; g += a.chunk) {
+    const index_t in_length = std::min(a.chunk, N - g);
+    auto in_chunk = slice(sig, {0, g}, {B, g + in_length}); // [B, in_length]
+    const index_t cnt = channelize_stream.feed(in_chunk, output_frame); // blocks per stream
+
+    // For real applications, consume slice(output_frame, {0, 0, 0}, {B, cnt, M}) here
+
+    // For validation only, copy the frame into the full-length buffer.
+    if (cnt > 0) {
+      (slice(full, {0, off, 0}, {B, off + cnt, M}) =
+           slice(output_frame, {0, 0, 0}, {B, cnt, M})).run(exec);
+    }
+    off += cnt;
+    ++nchunks;
+  }
+  const index_t tcnt = channelize_stream.flush(output_frame);
+  if (tcnt > 0) {
+    (slice(full, {0, off, 0}, {B, off + tcnt, M}) =
+         slice(output_frame, {0, 0, 0}, {B, tcnt, M})).run(exec);
+  }
+  off += tcnt;
+  // example-end channelize_poly_stream-4
+
+  cudaEventRecord(stop, exec.getStream());
+  exec.sync();
+  float ms = 0.0f;
+  cudaEventElapsedTime(&ms, start, stop);
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+
+  std::printf("  streamed %lld x %lld -> %lld x %lld blocks x %lld channels in %lld chunks + flush (%.3f ms)\n",
+              (long long)B, (long long)N, (long long)B, (long long)off, (long long)M,
+              (long long)nchunks, ms);
+  if (off != T_blocks) {
+    std::printf("  emitted %lld blocks per stream, expected %lld -> MISMATCH\n",
+                (long long)off, (long long)T_blocks);
+    return;
+  }
+
+  float max_abs = 0.0f, max_err = 0.0f;
+  for (index_t b = 0; b < B; ++b) {
+    for (index_t t = 0; t < T_blocks; ++t) {
+      for (index_t c = 0; c < M; ++c) {
+        max_abs = nan_max(max_abs, cuda::std::abs(ref(b, t, c)));
+        max_err = nan_max(max_err, cuda::std::abs(full(b, t, c) - ref(b, t, c)));
+      }
     }
   }
   const float rel = max_err / (1.0f + max_abs);
@@ -452,13 +775,25 @@ int main(int argc, char **argv)
 
   switch (a.op) {
     case StreamOp::Conv1D:
-      run_conv1d(a, exec);
+      if (a.batch > 1) {
+        run_conv1d_batched(a, exec);
+      } else {
+        run_conv1d(a, exec);
+      }
       break;
     case StreamOp::ResamplePoly:
-      run_resample(a, exec);
+      if (a.batch > 1) {
+        run_resample_batched(a, exec);
+      } else {
+        run_resample(a, exec);
+      }
       break;
     case StreamOp::ChannelizePoly:
-      run_channelize(a, exec);
+      if (a.batch > 1) {
+        run_channelize_batched(a, exec);
+      } else {
+        run_channelize(a, exec);
+      }
       break;
   }
 
