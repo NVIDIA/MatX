@@ -12,6 +12,7 @@ set (test_sources
     00_misc/ErrorTests.cu
     00_misc/FloatFloatTests.cu
     00_misc/GridDimTests.cu
+    00_misc/HalfComplexTests.cu
     00_misc/ProfilingTests.cu
     00_misc/PropertyTests.cu
     00_misc/TensorAccessorTests.cu
@@ -159,6 +160,17 @@ function(create_test_executable test_file)
     else()
         target_compile_options(${target_name} PRIVATE ${WARN_FLAGS})
         target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${MATX_CUDA_FLAGS}>)
+
+        # GCC 13 can diagnose a potential null dereference in Thrust's inlined
+        # OpenMP reductions when compiling optimized CUDA test code.
+        if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+            CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND IS_NVCPP EQUAL -1 AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "13" AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_LESS "14")
+            target_compile_options(${target_name} PRIVATE
+                "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CUDA>>:-Xcompiler=-Wno-error=null-dereference>"
+            )
+        endif()
     endif()
 
     target_include_directories(${target_name} PRIVATE "${target_inc}")
