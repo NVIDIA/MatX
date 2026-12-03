@@ -885,3 +885,33 @@ TEST(StreamingResample, BatchedRemappedRowsMatchOneShot)
   MaxAbsErr(acc, ref, 3 * M, max_err, max_abs);
   EXPECT_LT(max_err, 1e-4 * (1.0 + max_abs)) << "max_err=" << max_err;
 }
+
+// A batch whose [history | segment] buffer has more elements than index_t can
+// count, though each extent fits: with a 32-bit index_t (MATX_BUILD_32_BIT_SIZES)
+// 32768 rows of 65535 new samples fit, but the second feed prepends up to 511
+// history samples per row (2.16e9 elements). The CUDA launcher counts batches
+// from the leading extents, so every row is resampled. The segment is a
+// generator, so nothing that size is allocated; with up = 1, down = 512 and a
+// three-tap filter, each output reads only three samples.
+TEST(StreamingResample, BatchedRowsBeyondIndexRange)
+{
+  cudaExecutor exec{};
+  using T = float;
+  const index_t B = 32768, n = 65535, up = 1, down = 512;
+  auto h = make_tensor<T>({3});
+  for (index_t k = 0; k < 3; k++) { h(k) = 1.0f; }
+  auto stream_obj = make_resample_poly_stream<T>(h, {.up = up, .down = down}, {B}, exec);
+  auto frame = make_tensor<T>({B, stream_obj.max_output(n)});
+  auto seg = ones<T>({B, n});
+  stream_obj.feed(seg, frame);
+  const index_t cnt = stream_obj.feed(seg, frame);  // reads [history | segment]
+  exec.sync();
+  ASSERT_GT(cnt, 0);
+  // Every row is all ones and past the stream's start, so every output is the
+  // filter's sum.
+  for (index_t r : {index_t(0), B / 2, B - 1}) {
+    for (index_t i = 0; i < cnt; i++) {
+      ASSERT_EQ(frame(r, i), 3.0f) << "r=" << r << " i=" << i;
+    }
+  }
+}

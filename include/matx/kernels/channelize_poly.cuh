@@ -384,7 +384,8 @@ template <int THREADS, bool MaximallyDecimated, bool IsUnitStride, typename OutT
 __launch_bounds__(THREADS)
 __global__ void ChannelizePoly1D(
     OutType output, InType input, FilterType filter, index_t decimation_factor,
-    uint32_t smem_filter_bytes, index_t out_elem_offset, int elem_block_offset)
+    uint32_t smem_filter_bytes, index_t out_elem_offset, int elem_block_offset,
+    index_t batch_offset)
 {
     using output_t = typename OutType::value_type;
     using input_t = typename InType::value_type;
@@ -419,7 +420,8 @@ __global__ void ChannelizePoly1D(
 
     // Bind batch dimensions; output accesses retain (time, channel) indices.
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     if constexpr (MaximallyDecimated) {
         // Maximally decimated (D == M) path: filter phase is fixed per channel
@@ -609,7 +611,7 @@ __launch_bounds__(CTILE * (MaximallyDecimated ? detail::cpoly::SmemTiledMaxDecYT
 __global__ void ChannelizePoly1D_SmemTiled(
     OutType output, InType input, FilterType filter,
     IdxT elems_per_channel_per_cta, IdxT decimation_factor, int32_t num_phases_per_channel,
-    IdxT out_elem_offset)
+    IdxT out_elem_offset, index_t batch_offset)
 {
     using output_t = typename OutType::value_type;
     using input_t  = typename InType::value_type;
@@ -671,7 +673,8 @@ __global__ void ChannelizePoly1D_SmemTiled(
     }
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     if constexpr (FilterInSmem) {
         // Load filter into smem
@@ -1013,7 +1016,8 @@ __global__ void ChannelizePoly1D_SmemTiled(
 // Here only the two input-staging loads consult the global output-element index
 // (out_sample_ind / input_ind); the write row (out_elem_idx) stays local.
 template <bool IsUnitStride, typename OutType, typename InType, typename FilterType, typename AccumType>
-__global__ void ChannelizePoly1D_Smem(OutType output, InType input, FilterType filter, index_t elems_per_channel_per_cta, index_t out_elem_offset)
+__global__ void ChannelizePoly1D_Smem(OutType output, InType input, FilterType filter, index_t elems_per_channel_per_cta, index_t out_elem_offset,
+                                      index_t batch_offset)
 {
     using output_t = typename OutType::value_type;
     using input_t = typename InType::value_type;
@@ -1055,7 +1059,8 @@ __global__ void ChannelizePoly1D_Smem(OutType output, InType input, FilterType f
     const int32_t by = static_cast<int32_t>(blockDim.y);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     for (int32_t t = tid; t < filter_full_len; t += nthreads) {
         smem_h[t] = filter_acc(t);
@@ -1399,7 +1404,7 @@ template <int THREADS, int NUM_CHAN, int OUTPUTS_PER_THREAD,
           typename FilterType, typename AccumType>
 __device__ __forceinline__ void ChannelizePolyFusedSmallCachedBody(
     OutType &output, const InType &input, const FilterType &filter,
-    index_t out_elem_offset, uint8_t *smem_raw)
+    index_t out_elem_offset, uint8_t *smem_raw, index_t batch_offset)
 {
     constexpr int BLOCK_ROWS = THREADS * OUTPUTS_PER_THREAD;
     using traits = ChannelizePolyFusedSmallTraits<NUM_CHAN, OutType, InType, FilterType, AccumType>;
@@ -1421,7 +1426,8 @@ __device__ __forceinline__ void ChannelizePolyFusedSmallCachedBody(
     input_t *smem_input = reinterpret_cast<input_t *>(smem_raw + layout.input_offset);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t filter_elements = static_cast<int32_t>(layout.filter_elements);
@@ -1475,7 +1481,8 @@ template <int THREADS, int NUM_CHAN, int OUTPUTS_PER_THREAD,
           bool IsUnitStride, typename OutType, typename InType,
           typename FilterType, typename AccumType>
 __device__ __forceinline__ void ChannelizePolyFusedSmallDirectBody(
-    OutType &output, const InType &input, const FilterType &filter, index_t out_elem_offset)
+    OutType &output, const InType &input, const FilterType &filter, index_t out_elem_offset,
+    index_t batch_offset)
 {
     constexpr int BLOCK_ROWS = THREADS * OUTPUTS_PER_THREAD;
     using traits = ChannelizePolyFusedSmallTraits<NUM_CHAN, OutType, InType, FilterType, AccumType>;
@@ -1492,7 +1499,8 @@ __device__ __forceinline__ void ChannelizePolyFusedSmallDirectBody(
     const int32_t P = static_cast<int32_t>((filter_len + NUM_CHAN - 1) / NUM_CHAN);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const index_t block_start = static_cast<index_t>(blockIdx.x) * BLOCK_ROWS;
@@ -1586,7 +1594,8 @@ template <int THREADS, int OUTPUTS_PER_THREAD, bool IsUnitStride,
           typename OutType, typename InType, typename FilterType, typename AccumType>
 __device__ __forceinline__ void ChannelizePolyFusedM2D2Body(
     OutType &output, const InType &input, const FilterType &filter,
-    index_t out_elem_offset, index_t elems_per_channel_per_cta, uint8_t *smem_raw)
+    index_t out_elem_offset, index_t elems_per_channel_per_cta, uint8_t *smem_raw,
+    index_t batch_offset)
 {
     constexpr int BLOCK_ROWS = THREADS * OUTPUTS_PER_THREAD;
     constexpr int NUM_CHAN = 2;
@@ -1618,7 +1627,7 @@ __device__ __forceinline__ void ChannelizePolyFusedM2D2Body(
             ChannelizePolyFusedSmallDirectBody<
                 THREADS, NUM_CHAN, OUTPUTS_PER_THREAD, IsUnitStride,
                 OutType, InType, FilterType, AccumType>(
-                    output, input, filter, out_elem_offset);
+                    output, input, filter, out_elem_offset, batch_offset);
             return;
         }
     }
@@ -1629,7 +1638,8 @@ __device__ __forceinline__ void ChannelizePolyFusedM2D2Body(
     shared_input_t *smem_input = reinterpret_cast<shared_input_t *>(smem_raw + layout.input_offset);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     ChannelizePolyFusedM2LoadFilter<THREADS>(filter_acc, smem_filter, P, filter_len, tid);
@@ -1686,7 +1696,7 @@ template <int THREADS, int OUTPUTS_PER_THREAD, bool IsUnitStride,
           typename OutType, typename InType, typename FilterType, typename AccumType>
 __device__ __forceinline__ void ChannelizePolyFusedM2D1Body(
     OutType &output, const InType &input, const FilterType &filter, index_t out_elem_offset,
-    uint8_t *smem_raw)
+    uint8_t *smem_raw, index_t batch_offset)
 {
     constexpr int BLOCK_OUTPUTS = THREADS * OUTPUTS_PER_THREAD;
     constexpr int NUM_CHAN = 2;
@@ -1711,7 +1721,8 @@ __device__ __forceinline__ void ChannelizePolyFusedM2D1Body(
     shared_input_t *smem_input = reinterpret_cast<shared_input_t *>(smem_raw + layout.input_offset);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     ChannelizePolyFusedM2LoadFilter<THREADS>(filter_acc, smem_filter, P, filter_len, tid);
@@ -1764,7 +1775,8 @@ template <int THREADS, int NUM_CHAN, int NROWS, bool MaximallyDecimated,
           typename FilterType, typename AccumType, typename IdxT>
 __device__ __forceinline__ void ChannelizePolyFusedRadixPow2Body(
     OutType &output, const InType &input, const FilterType &filter,
-    IdxT elems_per_channel_per_cta, IdxT decimation_factor, IdxT out_elem_offset, uint8_t *smem_raw)
+    IdxT elems_per_channel_per_cta, IdxT decimation_factor, IdxT out_elem_offset, uint8_t *smem_raw,
+    index_t batch_offset)
 {
     using config = detail::cpoly::FusedRadixConfig<NUM_CHAN, AccumType>;
     constexpr int RADIX_1 = config::Radix1;
@@ -1813,7 +1825,8 @@ __device__ __forceinline__ void ChannelizePolyFusedRadixPow2Body(
         smem_raw + layout.twiddle_radix2_offset);
 
     auto [input_b, output_b, filter_acc] =
-        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter, blockIdx.z);
+        detail::cpoly::MakeAccessors<IsUnitStride>(output, input, filter,
+            batch_offset + static_cast<index_t>(blockIdx.z));
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t fir_group = tid / ROW_STRIDE;
@@ -2157,7 +2170,8 @@ template <int THREADS, int NUM_CHAN, int NROWS, bool MaximallyDecimated,
           typename FilterType, typename AccumType, typename IdxT>
 __device__ __forceinline__ void ChannelizePolyFusedRadixBody(
     OutType &output, const InType &input, const FilterType &filter,
-    IdxT elems_per_channel_per_cta, IdxT decimation_factor, IdxT out_elem_offset)
+    IdxT elems_per_channel_per_cta, IdxT decimation_factor, IdxT out_elem_offset,
+    index_t batch_offset)
 {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     using config = detail::cpoly::FusedRadixConfig<
@@ -2170,7 +2184,8 @@ __device__ __forceinline__ void ChannelizePolyFusedRadixBody(
         if constexpr (NUM_CHAN == 2 && traits::UseM2PairLeaf) {
             ChannelizePolyFusedM2D2Body<
                 THREADS, OUTPUTS_PER_THREAD, IsUnitStride, OutType, InType, FilterType, AccumType>(
-                    output, input, filter, out_elem_offset, elems_per_channel_per_cta, smem_raw);
+                    output, input, filter, out_elem_offset, elems_per_channel_per_cta, smem_raw,
+                    batch_offset);
         } else {
             const IdxT P = (filter.Size(FilterType::Rank() - 1) + NUM_CHAN - 1) / NUM_CHAN;
             if (detail::cpoly::FusedSmallUseDirect<
@@ -2179,24 +2194,24 @@ __device__ __forceinline__ void ChannelizePolyFusedRadixBody(
                 ChannelizePolyFusedSmallDirectBody<
                     THREADS, NUM_CHAN, OUTPUTS_PER_THREAD, IsUnitStride,
                     OutType, InType, FilterType, AccumType>(
-                        output, input, filter, out_elem_offset);
+                        output, input, filter, out_elem_offset, batch_offset);
             } else {
                 ChannelizePolyFusedSmallCachedBody<
                     THREADS, NUM_CHAN, OUTPUTS_PER_THREAD, IsUnitStride,
                     OutType, InType, FilterType, AccumType>(
-                        output, input, filter, out_elem_offset, smem_raw);
+                        output, input, filter, out_elem_offset, smem_raw, batch_offset);
             }
         }
     } else if constexpr (NUM_CHAN == 2) {
         ChannelizePolyFusedM2D1Body<
             THREADS, OUTPUTS_PER_THREAD, IsUnitStride, OutType, InType, FilterType, AccumType>(
-                output, input, filter, out_elem_offset, smem_raw);
+                output, input, filter, out_elem_offset, smem_raw, batch_offset);
     } else {
         ChannelizePolyFusedRadixPow2Body<
             THREADS, NUM_CHAN, NROWS, MaximallyDecimated, IsUnitStride,
             OutType, InType, FilterType, AccumType>(
                 output, input, filter, elems_per_channel_per_cta,
-                decimation_factor, out_elem_offset, smem_raw);
+                decimation_factor, out_elem_offset, smem_raw, batch_offset);
     }
 }
 
@@ -2214,11 +2229,12 @@ __global__ void ChannelizePoly1D_FusedRadixPow2(
     OutType output, InType input, FilterType filter,
     cuda::std::type_identity_t<IdxT> elems_per_channel_per_cta,
     cuda::std::type_identity_t<IdxT> decimation_factor,
-    cuda::std::type_identity_t<IdxT> out_elem_offset)
+    cuda::std::type_identity_t<IdxT> out_elem_offset, index_t batch_offset)
 {
     ChannelizePolyFusedRadixBody<THREADS, NUM_CHAN, NROWS, MaximallyDecimated,
         IsUnitStride, OutType, InType, FilterType, AccumType>(
-            output, input, filter, elems_per_channel_per_cta, decimation_factor, out_elem_offset);
+            output, input, filter, elems_per_channel_per_cta, decimation_factor, out_elem_offset,
+            batch_offset);
 }
 
 template <int THREADS, int NUM_CHAN, int NROWS, bool MaximallyDecimated,
@@ -2233,11 +2249,12 @@ __global__ void ChannelizePoly1D_FusedRadixPow2(
     OutType output, InType input, FilterType filter,
     cuda::std::type_identity_t<IdxT> elems_per_channel_per_cta,
     cuda::std::type_identity_t<IdxT> decimation_factor,
-    cuda::std::type_identity_t<IdxT> out_elem_offset)
+    cuda::std::type_identity_t<IdxT> out_elem_offset, index_t batch_offset)
 {
     ChannelizePolyFusedRadixBody<THREADS, NUM_CHAN, NROWS, MaximallyDecimated,
         IsUnitStride, OutType, InType, FilterType, AccumType>(
-            output, input, filter, elems_per_channel_per_cta, decimation_factor, out_elem_offset);
+            output, input, filter, elems_per_channel_per_cta, decimation_factor, out_elem_offset,
+            batch_offset);
 }
 
 // Unpack the compressed representation of the spectrum after a real-to-complex FFT.

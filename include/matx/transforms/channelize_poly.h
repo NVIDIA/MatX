@@ -57,9 +57,24 @@ namespace matx {
 namespace detail {
 namespace cpoly {
 
-// Largest batch (product of the input's batch dimensions) the CUDA kernels can
-// launch: the batch is the grid's z dimension, whose limit is 65535.
+// Most batches (of the product of the input's batch dimensions) one CUDA
+// launch covers: the filter kernels put the batch in the grid's z dimension,
+// whose limit is 65535. Larger batches run as several launches (see
+// ForEachBatchChunk).
 constexpr index_t MaxCudaBatches = 65535;
+
+// Calls launch(batch_offset, batches) for consecutive chunks of at most
+// MaxCudaBatches of num_batches batches. Each launch sets grid.z to batches,
+// and the kernel adds batch_offset to blockIdx.z to find its batch.
+template <typename Launch>
+inline void ForEachBatchChunk(index_t num_batches, Launch &&launch)
+{
+  for (index_t batch_offset = 0; batch_offset < num_batches; batch_offset += MaxCudaBatches) {
+    launch(batch_offset,
+           static_cast<uint32_t>(std::min(MaxCudaBatches, num_batches - batch_offset)));
+  }
+}
+
 
 // Whether a complex output with unit last-dim stride can be viewed as twice as
 // many reals with every stride doubled (the R2C path's scratch view in
@@ -417,7 +432,7 @@ inline void SmemTiledImpl(
 
   const index_t num_channels = o.Size(OutType::Rank() - 1);
   const index_t nout_per_channel = o.Size(OutType::Rank() - 2);
-  const int num_batches = static_cast<int>(TotalSize(i) / i.Size(i.Rank() - 1));
+  const index_t num_batches = detail::BatchCount(i);
 
   const index_t gcd_val = std::gcd(num_channels, decimation_factor);
   const int32_t K = static_cast<int32_t>(num_channels / gcd_val);
@@ -440,7 +455,7 @@ inline void SmemTiledImpl(
       (nout_per_channel + elem_per_block - 1) / elem_per_block);
 
   dim3 block(CTILE, MaximallyDecimated ? SmemTiledMaxDecYThreads : NOUT);
-  dim3 grid(time_blocks, channel_tiles, num_batches);
+  dim3 grid(time_blocks, channel_tiles, 1);  // grid.z is set per batch chunk
 
   // Use int32_t for intra-kernel index arithmetic when all indices fit,
   // avoiding 64-bit IMAD.WIDE instructions in the inner loops.
@@ -462,10 +477,14 @@ inline void SmemTiledImpl(
     auto launch_with_layout = [&](auto in_smem_c, auto full_c) {
       constexpr bool FIS = decltype(in_smem_c)::value;
       constexpr bool FFL = decltype(full_c)::value;
-      ChannelizePoly1D_SmemTiled<CTILE, NOUT, MaximallyDecimated,
-          FIS, FFL, IsUnitStride, IdxT,
-          OutType, InType, FilterType, AccumType>
-          <<<grid, block, plan.bytes, stream>>>(o, i, filter, epb, df, K, oeo);
+      ForEachBatchChunk(num_batches, [&](index_t batch_offset, uint32_t batches) {
+        dim3 chunk_grid = grid;
+        chunk_grid.z = batches;
+        ChannelizePoly1D_SmemTiled<CTILE, NOUT, MaximallyDecimated,
+            FIS, FFL, IsUnitStride, IdxT,
+            OutType, InType, FilterType, AccumType>
+            <<<chunk_grid, block, plan.bytes, stream>>>(o, i, filter, epb, df, K, oeo, batch_offset);
+      });
     };
 
     switch (plan.filter_layout) {
@@ -537,7 +556,7 @@ inline void Generic(OutType o, const InType &i,
 
   const index_t num_channels = o.Size(OutType::Rank()-1);
   const index_t nout_per_channel = o.Size(OutType::Rank()-2);
-  const int num_batches = static_cast<int>(TotalSize(i)/i.Size(i.Rank() - 1));
+  const index_t num_batches = detail::BatchCount(i);
 
   using filter_t = typename FilterType::value_type;
   const index_t filter_len = filter.Size(FilterType::Rank()-1);
@@ -554,24 +573,27 @@ inline void Generic(OutType o, const InType &i,
   auto launch = [&](auto is_unit_c) {
     constexpr bool IsUnitStride = decltype(is_unit_c)::value;
     for (index_t offset = 0; offset < elem_blocks; offset += max_grid_y) {
-      const dim3 grid(static_cast<uint32_t>(num_channels),
-                      static_cast<uint32_t>(std::min(max_grid_y, elem_blocks - offset)),
-                      num_batches);
-      if (decimation_factor == num_channels) {
-        // For M == D, cache one filter phase in dynamic shared memory if it fits.
-        const index_t filter_phase_len = (filter_len + num_channels - 1) / num_channels;
-        const size_t smem_needed = static_cast<size_t>(filter_phase_len) * sizeof(filter_t);
-        const uint32_t smem_bytes = (smem_needed <= GenericMaxFilterSmemBytes)
-            ? static_cast<uint32_t>(smem_needed) : 0;
-        ChannelizePoly1D<THREADS, true, IsUnitStride, OutType, InType, FilterType, AccumType>
-            <<<grid, THREADS, smem_bytes, stream>>>(
-                o, i, filter, decimation_factor, smem_bytes, out_elem_offset,
-                static_cast<int>(offset));
-      } else {
-        ChannelizePoly1D<THREADS, false, IsUnitStride, OutType, InType, FilterType, AccumType>
-            <<<grid, THREADS, 0, stream>>>(
-                o, i, filter, decimation_factor, 0, out_elem_offset, static_cast<int>(offset));
-      }
+      ForEachBatchChunk(num_batches, [&](index_t batch_offset, uint32_t batches) {
+        const dim3 grid(static_cast<uint32_t>(num_channels),
+                        static_cast<uint32_t>(std::min(max_grid_y, elem_blocks - offset)),
+                        batches);
+        if (decimation_factor == num_channels) {
+          // For M == D, cache one filter phase in dynamic shared memory if it fits.
+          const index_t filter_phase_len = (filter_len + num_channels - 1) / num_channels;
+          const size_t smem_needed = static_cast<size_t>(filter_phase_len) * sizeof(filter_t);
+          const uint32_t smem_bytes = (smem_needed <= GenericMaxFilterSmemBytes)
+              ? static_cast<uint32_t>(smem_needed) : 0;
+          ChannelizePoly1D<THREADS, true, IsUnitStride, OutType, InType, FilterType, AccumType>
+              <<<grid, THREADS, smem_bytes, stream>>>(
+                  o, i, filter, decimation_factor, smem_bytes, out_elem_offset,
+                  static_cast<int>(offset), batch_offset);
+        } else {
+          ChannelizePoly1D<THREADS, false, IsUnitStride, OutType, InType, FilterType, AccumType>
+              <<<grid, THREADS, 0, stream>>>(
+                  o, i, filter, decimation_factor, 0, out_elem_offset, static_cast<int>(offset),
+                  batch_offset);
+        }
+      });
     }
   };
 
@@ -623,7 +645,7 @@ inline void Smem(OutType o, const InType &i, const FilterType &filter,
 
   const index_t num_channels = o.Size(OutType::Rank()-1);
   const index_t nout_per_channel = o.Size(OutType::Rank()-2);
-  const int num_batches = static_cast<int>(TotalSize(i)/i.Size(i.Rank() - 1));
+  const index_t num_batches = detail::BatchCount(i);
 
   dim3 block(static_cast<int>(num_channels), FullSmemKernelNoutPerIter);
   size_t smem_size = SmemSizeBytes(o, i, filter);
@@ -636,8 +658,9 @@ inline void Smem(OutType o, const InType &i, const FilterType &filter,
     const index_t row_bytes = num_channels * static_cast<index_t>(
         sizeof(typename InType::value_type) + 2 * sizeof(AccumType));
     const size_t batch_bytes = static_cast<size_t>(nout_per_channel) * row_bytes;
-    const size_t input_bytes = static_cast<size_t>(TotalSize(i)) *
-        sizeof(typename InType::value_type);
+    // Batches times row length: unlike TotalSize(i), this cannot overflow index_t.
+    const size_t input_bytes = static_cast<size_t>(num_batches) *
+        static_cast<size_t>(i.Size(InType::Rank() - 1)) * sizeof(typename InType::value_type);
     // When input fits L2 but the pipeline footprint does not, retain small
     // whole-warp tiles and enough CTAs to cover the kernel's residency.
     const bool cache_pressure = block.x * block.y <= 3 * 32 &&
@@ -676,10 +699,13 @@ inline void Smem(OutType o, const InType &i, const FilterType &filter,
         elem_per_block >= group && 4 * elem_per_block < 3 * rounded) {
       elem_per_block = rounded;
     }
-    dim3 grid(static_cast<uint32_t>(
-        (nout_per_channel + elem_per_block - 1) / elem_per_block), 1, num_batches);
-    kernel
-        <<<grid, block, smem_size, stream>>>(o, i, filter, elem_per_block, out_elem_offset);
+    const uint32_t time_blocks = static_cast<uint32_t>(
+        (nout_per_channel + elem_per_block - 1) / elem_per_block);
+    ForEachBatchChunk(num_batches, [&](index_t batch_offset, uint32_t batches) {
+      const dim3 grid(time_blocks, 1, batches);
+      kernel<<<grid, block, smem_size, stream>>>(
+          o, i, filter, elem_per_block, out_elem_offset, batch_offset);
+    });
   };
   DispatchUnitStride(launch, o, i, filter);
 #endif
@@ -773,7 +799,7 @@ inline void FusedRadixImpl(
   constexpr int threads = config::Threads;
   constexpr int nrows = config::NRows;
   const index_t nout_per_channel = o.Size(OutType::Rank() - 2);
-  const int num_batches = static_cast<int>(TotalSize(i) / i.Size(i.Rank() - 1));
+  const index_t num_batches = detail::BatchCount(i);
   constexpr int target_blocks = 512;
   index_t elem_per_block;
   if constexpr (NUM_CHAN == 2 || (NUM_CHAN <= 6 && MaximallyDecimated)) {
@@ -798,7 +824,6 @@ inline void FusedRadixImpl(
   }
   const int time_blocks = static_cast<int>(
       (nout_per_channel + elem_per_block - 1) / elem_per_block);
-  const dim3 grid(time_blocks, 1, num_batches);
   const size_t smem_size =
       FusedRadixSizeBytes<NUM_CHAN, OutType, InType, FilterType, AccumType>(
           o, i, filter, decimation_factor);
@@ -807,12 +832,15 @@ inline void FusedRadixImpl(
     constexpr bool is_unit_stride = decltype(is_unit_c)::value;
     auto launch_indexed = [&](auto idx_tag) {
       using IdxT = decltype(idx_tag);
-      ChannelizePoly1D_FusedRadixPow2<
-          threads, NUM_CHAN, nrows, MaximallyDecimated, is_unit_stride,
-          OutType, InType, FilterType, AccumType, IdxT>
-          <<<grid, threads, smem_size, stream>>>(o, i, filter,
-              static_cast<IdxT>(elem_per_block), static_cast<IdxT>(decimation_factor),
-              static_cast<IdxT>(out_elem_offset));
+      ForEachBatchChunk(num_batches, [&](index_t batch_offset, uint32_t batches) {
+        const dim3 grid(time_blocks, 1, batches);
+        ChannelizePoly1D_FusedRadixPow2<
+            threads, NUM_CHAN, nrows, MaximallyDecimated, is_unit_stride,
+            OutType, InType, FilterType, AccumType, IdxT>
+            <<<grid, threads, smem_size, stream>>>(o, i, filter,
+                static_cast<IdxT>(elem_per_block), static_cast<IdxT>(decimation_factor),
+                static_cast<IdxT>(out_elem_offset), batch_offset);
+      });
     };
     // Narrow only grouped mixed-radix warp FFTs; retain all other index paths.
     if constexpr (sizeof(index_t) <= sizeof(int32_t) || !config::WarpFft || config::Radix1 == 1) {
@@ -952,8 +980,9 @@ inline bool PreferFusedRadix(const InType &in, const FilterType &filter, index_t
 {
   using types = FusedRadixTypes<OutType, InType, FilterType, AccumType>;
   const index_t input_length = in.Size(InType::Rank() - 1);
-  const size_t input_bytes = static_cast<size_t>(TotalSize(in)) *
-      sizeof(typename InType::value_type);
+  // Batches times row length: unlike TotalSize(in), this cannot overflow index_t.
+  const size_t input_bytes = static_cast<size_t>(detail::BatchCount(in)) *
+      static_cast<size_t>(input_length) * sizeof(typename InType::value_type);
   const index_t taps = (filter.Size(FilterType::Rank() - 1) + num_channels - 1) / num_channels;
   return VisitFusedRadixChannels<!types::General>(num_channels, [&](auto channels_c) {
     constexpr int channels = decltype(channels_c)::value;
@@ -1001,8 +1030,8 @@ inline void UnpackDFT(DataType inout, cudaStream_t stream)
   constexpr int THREADS = 128;
   const index_t num_elem_per_channel = inout.Size(DataType::Rank()-2);
   const index_t num_channels = inout.Size(DataType::Rank()-1);
-  const int num_batches = static_cast<int>(TotalSize(inout)/
-    (num_channels * num_elem_per_channel));
+  // Batches (all but the block and channel dimensions) go in grid.x.
+  const int num_batches = static_cast<int>(detail::BatchCount(inout, /*inner_dims=*/2));
   const int gy = static_cast<int>(std::min<index_t>(
       (num_elem_per_channel + THREADS - 1) / THREADS, 65535));
   const dim3 grid(num_batches, gy);
@@ -1287,18 +1316,10 @@ inline void channelize_poly_impl(OutType out, const InType &in, const FilterType
   detail::cpoly::ValidateChannelizePolyArgs<AccumType>(
       out, in, f, num_channels, decimation_factor, out_elem_offset);
   // An empty signal, batch dimension, or output window leaves nothing to compute.
-  if (TotalSize(out) == 0) {
-    return;
-  }
-
-  // The CUDA filter kernels put the batch in grid.z, which allows at most 65535
-  // blocks. We should handle larger batches by splitting across more dimensions
-  // or iterating, but for now reject batches for which grid.z would be too large.
-  const index_t num_batches = TotalSize(in) / in.Size(InputOp::Rank() - 1);
-  if (num_batches > detail::cpoly::MaxCudaBatches) {
-    MATX_THROW(matxInvalidSize,
-        "channelize_poly: CUDA executors support at most 65535 batches (the product of "
-        "the input's batch dimensions)");
+  for (int d = 0; d < OutputOp::Rank(); d++) {
+    if (out.Size(d) == 0) {
+      return;
+    }
   }
 
   const auto attrs = detail::cpoly::GetDeviceInfo();

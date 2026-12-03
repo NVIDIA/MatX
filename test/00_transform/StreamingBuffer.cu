@@ -419,3 +419,16 @@ TEST(StreamingBuffer, BatchedReversedRowsUseConcat)
     EXPECT_TRUE(called);
   }
 }
+
+// The CUDA launchers count batches from the leading extents, never from
+// TotalSize, so the count is right even when the total element count overflows
+// index_t: with a 32-bit index_t a [32768, 66046] buffer has 2.16e9 elements.
+// Generators need no storage.
+TEST(StreamingBuffer, BatchCountUsesLeadingExtents)
+{
+  EXPECT_EQ(detail::BatchCount(ones<float>({32768, 66046})), 32768);
+  EXPECT_EQ(detail::BatchCount(ones<float>({256, 256, 4})), 65536);
+  // e.g. [batch..., blocks, channels]
+  EXPECT_EQ(detail::BatchCount(ones<float>({4, 5, 6, 7}), /*inner_dims=*/2), 20);
+  EXPECT_EQ(detail::BatchCount(ones<float>({9})), 1);
+}

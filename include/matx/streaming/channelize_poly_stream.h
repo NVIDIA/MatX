@@ -133,20 +133,6 @@ public:
     static_assert(FilterOp::Rank() == 1, "ChannelizePolyStream supports 1D filters");
     detail::ValidateStreamBatchShape<BATCH_RANK>(batch_shape_,
         "ChannelizePolyStream: each batch extent must be positive");
-    if constexpr (is_cuda_executor_v<Exec> && BATCH_RANK > 0) {
-      // CUDA channelize_poly runs at most MaxCudaBatches batches. Reject a larger
-      // batch here rather than on the first feed that produces blocks. Compare
-      // before multiplying so the running product cannot overflow index_t.
-      index_t batches = 1;
-      for (int d = 0; d < BATCH_RANK; d++) {
-        if (batch_shape_[d] > detail::cpoly::MaxCudaBatches / batches) {
-          MATX_THROW(matxInvalidSize,
-              "ChannelizePolyStream: CUDA executors support at most 65535 streams (the "
-              "product of the batch extents)");
-        }
-        batches *= batch_shape_[d];
-      }
-    }
     if (M_ <= 0 || D_ <= 0) {
       MATX_THROW(matxInvalidParameter,
           "ChannelizePolyStream: num_channels and decimation_factor must be positive");
@@ -580,9 +566,7 @@ auto make_channelize_poly_stream(const FilterOp &filter,
  * @param filter FIR prototype filter (1D, length >= 1), shared by every
  *   stream; see the unbatched overload
  * @param params Stream parameters; see ChannelizePolyStreamParams
- * @param batch_shape Extents of the leading batch dimensions (each positive).
- *   On a CUDA executor their product can be at most 65,535, the CUDA
- *   channelize_poly limit; construction throws matxInvalidSize otherwise.
+ * @param batch_shape Extents of the leading batch dimensions (each positive)
  * @param exec Executor bound to this stream's lifetime; see the unbatched
  *   overload. Unlike there, it is required: a braced third argument without
  *   it, such as `{0}`, selects the unbatched overload and constructs its

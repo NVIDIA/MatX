@@ -1610,7 +1610,7 @@ TEST(ChannelizePoly, FusedRadixPow2Strided)
               config::NRows, Decimation == Channels, false,
               OutOp, InOp, FilterOp, Scalar>
               <<<grid, config::Threads, smem, cuda_exec.getStream()>>>(
-                  output, input, filter, rows_per_cta, Decimation, offset);
+                  output, input, filter, rows_per_cta, Decimation, offset, index_t{0});
         } else {
           channelize_poly_impl<OutOp, InOp, FilterOp, Scalar>(
               output, input, filter, Channels, Decimation, cuda_exec.getStream(), offset);
@@ -3062,41 +3062,101 @@ TEST(ChannelizePoly, TiledIndexWidthNearInt32Limit)
   MATX_EXIT_HANDLER();
 }
 
-// The CUDA kernels put the batch in grid.z, which allows at most 65535 blocks.
-// A larger batch used to fail to launch without reporting an error, leaving the
-// output unwritten; it now throws. A batch of exactly 65535 still runs.
-TEST(ChannelizePoly, CudaBatchLimit)
+// The CUDA filter kernels put the batch in grid.z, which allows at most 65535
+// blocks, so a larger batch runs as several launches, each adding its first
+// batch to blockIdx.z. Every backend must cover every batch: rows on both sides
+// of the chunk boundary are compared against single-row results. The public
+// operator also runs inside a larger expression, where an error could not be
+// caught (PreRun is noexcept); with chunked launches there is none to raise.
+TEST(ChannelizePoly, CudaBatchesBeyondOneLaunch)
 {
   MATX_ENTER_HANDLER();
+  namespace cp = detail::cpoly;
   cudaExecutor exec{};
   using CT = cuda::std::complex<float>;
-  const index_t M = 8, D = 8, L = 32, n = 16, rows = 65535;
-  const index_t T = (n + D - 1) / D;
-  auto h = make_tensor<float>({L});
-  for (index_t k = 0; k < L; k++) { h(k) = std::cos(0.1f * static_cast<float>(k)); }
+  const index_t rows = cp::MaxCudaBatches + 7, n = 32;  // two launches
+  const index_t check_rows[] = {0, cp::MaxCudaBatches - 1, cp::MaxCudaBatches, rows - 1};
 
-  auto x = make_tensor<float>({rows, n});
+  auto x_storage = make_tensor<float>({rows, n});
   for (index_t r = 0; r < rows; r++) {
     for (index_t i = 0; i < n; i++) {
-      x(r, i) = std::sin(0.01f * static_cast<float>((r % 97 + 1) * i));
+      x_storage(r, i) = std::sin(0.01f * static_cast<float>((r % 97 + 1) * i)) +
+                        0.001f * static_cast<float>(r % 13);
     }
   }
-  auto y = make_tensor<CT>({rows, T, M});
-  (y = channelize_poly(x, h, M, D)).run(exec);
-  auto x_last = slice<1>(x, {rows - 1, 0}, {matxDropDim, matxEnd});
-  auto y_last = make_tensor<CT>({T, M});
-  (y_last = channelize_poly(x_last, h, M, D)).run(exec);
-  exec.sync();
-  for (index_t t = 0; t < T; t++) {
-    for (index_t c = 0; c < M; c++) {
-      EXPECT_LT(cuda::std::abs(y(rows - 1, t, c) - y_last(t, c)), 1e-4f) << "t=" << t << " c=" << c;
-    }
-  }
+  detail::base_type_t<decltype(x_storage)> x = x_storage;
 
-  // 256 x 256 = 65536 batches: one over the limit.
-  auto x_over = make_tensor<float>({256, 256, n});
-  auto y_over = make_tensor<CT>({256, 256, T, M});
-  EXPECT_THROW((y_over = channelize_poly(x_over, h, M, D)).run(exec), detail::matxException);
+  struct Cfg { index_t M, D, L; };
+  // Covers the fused small, M = 2 and radix bodies, the shared-memory and tiled
+  // kernels, and the generic kernel.
+  for (Cfg cfg : {Cfg{8, 8, 32}, Cfg{8, 4, 32}, Cfg{64, 32, 511}, Cfg{6, 6, 24},
+                  Cfg{2, 1, 16}, Cfg{2, 2, 16}}) {
+    SCOPED_TRACE(::testing::Message() << "M=" << cfg.M << " D=" << cfg.D << " L=" << cfg.L);
+    const index_t M = cfg.M, D = cfg.D, T = (n + D - 1) / D;
+    auto h = make_tensor<float>({cfg.L});
+    for (index_t k = 0; k < cfg.L; k++) {
+      h(k) = std::cos(0.1f * static_cast<float>(k)) / static_cast<float>(cfg.L);
+    }
+
+    // Single-row references.
+    auto ref = make_tensor<CT>({4, T, M});
+    for (int c = 0; c < 4; c++) {
+      auto row = slice<1>(x_storage, {check_rows[c], 0}, {matxDropDim, matxEnd});
+      auto ref_row = slice<2>(ref, {c, 0, 0}, {matxDropDim, matxEnd, matxEnd});
+      (ref_row = channelize_poly(row, h, M, D)).run(exec);
+    }
+    exec.sync();
+    auto expect_rows = [&](auto &&value_at, const char *what) {
+      for (int c = 0; c < 4; c++) {
+        for (index_t t = 0; t < T; t++) {
+          for (index_t ch = 0; ch < M; ch++) {
+            const CT expected = ref(c, t, ch);
+            EXPECT_LT(cuda::std::abs(value_at(check_rows[c], t, ch) - expected),
+                      2e-4f * (1.0f + cuda::std::abs(expected)))
+                << what << ": row=" << check_rows[c] << " t=" << t << " c=" << ch;
+          }
+        }
+      }
+    };
+
+    auto y_storage = make_tensor<CT>({rows, T, M});
+    detail::base_type_t<decltype(y_storage)> y = y_storage;
+    using OutOp = decltype(y);
+    using InOp = decltype(x);
+    using FilterOp = decltype(h);
+
+    // Each backend that can run this configuration.
+    std::vector<cp::Plan> plans(3);
+    plans[0].backend = cp::Backend::Fused;
+    plans[1].backend = cp::Backend::Smem;
+    plans[2].backend = cp::Backend::Tiled;
+    plans[2].tiled = cp::SmemTiledPlanWithLayout(y, x, h, D, cp::SmemTiledNout,
+                                                 cp::SmemTiledFilterLayout::Full);
+    plans.push_back(cp::Plan{});  // Generic
+    int launched = 0;
+    for (const auto &p : plans) {
+      if (!cp::PlanIsLaunchable<OutOp, InOp, FilterOp, float>(p, y, x, h, M, D)) {
+        continue;
+      }
+      SCOPED_TRACE(::testing::Message() << "backend=" << static_cast<int>(p.backend));
+      launched++;
+      (y_storage = CT{9, -9}).run(exec);
+      cp::ExecutePlan<OutOp, InOp, FilterOp, float>(p, y, x, h, M, D, exec.getStream());
+      MATX_CUDA_CHECK_LAST_ERROR();
+      exec.sync();
+      expect_rows([&](index_t r, index_t t, index_t ch) { return y_storage(r, t, ch); }, "plan");
+    }
+    EXPECT_GE(launched, 2);
+
+    // Public operator, assigned directly and inside a larger expression.
+    (y_storage = channelize_poly(x_storage, h, M, D)).run(exec);
+    exec.sync();
+    expect_rows([&](index_t r, index_t t, index_t ch) { return y_storage(r, t, ch); }, "direct");
+    auto y_neg = make_tensor<CT>({rows, T, M});
+    (y_neg = -channelize_poly(x_storage, h, M, D)).run(exec);
+    exec.sync();
+    expect_rows([&](index_t r, index_t t, index_t ch) { return -y_neg(r, t, ch); }, "nested");
+  }
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
   MATX_EXIT_HANDLER();
 }

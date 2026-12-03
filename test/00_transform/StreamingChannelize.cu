@@ -763,24 +763,54 @@ TEST(StreamingChannelize, BatchedRemappedRowsMatchOneShot)
   EXPECT_LT(max_err, 1e-3 * (1.0 + max_abs)) << "max_err=" << max_err;
 }
 
-// A CUDA batch over channelize_poly's 65535-batch limit is rejected at
-// construction, rather than on the first feed that produces blocks. A batch of
-// exactly 65535 is accepted, and host executors have no such limit.
-TEST(StreamingChannelize, BatchedCudaBatchLimitThrows)
+// More streams than one CUDA channelizer launch covers (65535, the grid.z
+// limit): every stream, including those past the first launch's chunk, matches
+// a one-shot channelize_poly of its own signal.
+TEST(StreamingChannelize, BatchedMoreStreamsThanOneLaunch)
 {
   cudaExecutor exec{};
   using T = float;
-  const index_t M = 8, D = 8, L = 32;
+  using CT = cuda::std::complex<float>;
+  const index_t M = 8, D = 4, L = 32, N = 80, n = 40;
+  const Batch2 batch{2, 32769};  // 65538 streams
   auto h = make_tensor<T>({L});
   for (index_t k = 0; k < L; k++) { h(k) = 1.0f / static_cast<float>(k + 1); }
-  const ChannelizePolyStreamParams params{.num_channels = M, .decimation_factor = D};
-  EXPECT_THROW((make_channelize_poly_stream<T>(h, params, {256, 256}, exec)), detail::matxException);
-  EXPECT_THROW((make_channelize_poly_stream<T>(h, params, {65536}, exec)), detail::matxException);
-  EXPECT_NO_THROW((make_channelize_poly_stream<T>(h, params, {65535}, exec)));
-  SingleThreadedHostExecutor host_exec{};
-  EXPECT_NO_THROW((make_channelize_poly_stream<T>(h, params, {256, 256}, host_exec)));
+  auto sig = MakeBatchedSignal<T>(batch, N, N, 1);
+  auto stream_obj = make_channelize_poly_stream<T>(
+      h, {.num_channels = M, .decimation_factor = D}, batch, exec);
+  const index_t T_blocks = (N + D - 1) / D;
+  auto frame = make_tensor<CT>({batch[0], batch[1], stream_obj.max_output(n), M});
+  auto acc = make_tensor<CT>({batch[0], batch[1], T_blocks, M});
+  index_t off = 0;
+  auto collect = [&](index_t cnt) {
+    if (cnt > 0 && off + cnt <= T_blocks) {
+      (slice(acc, {0, 0, off, 0}, {batch[0], batch[1], off + cnt, M}) =
+           slice(frame, {0, 0, 0, 0}, {batch[0], batch[1], cnt, M})).run(exec);
+    }
+    off += cnt;
+  };
+  for (index_t g = 0; g < N; g += n) {
+    collect(stream_obj.feed(slice(sig, {0, 0, g}, {batch[0], batch[1], g + n}), frame));
+  }
+  collect(stream_obj.flush(frame));
   exec.sync();
-  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(off, T_blocks);
+
+  // Streams on both sides of the first launch's last batch (65534 is (1, 32765)).
+  const index_t check[][2] = {{0, 0}, {1, 32765}, {1, 32766}, {1, 32768}};
+  for (const auto &bc : check) {
+    auto row = slice<1>(sig, {bc[0], bc[1], 0}, {matxDropDim, matxDropDim, matxEnd});
+    auto ref = make_tensor<CT>({T_blocks, M});
+    (ref = channelize_poly(row, h, M, D)).run(exec);
+    exec.sync();
+    for (index_t t = 0; t < T_blocks; t++) {
+      for (index_t c = 0; c < M; c++) {
+        EXPECT_LT(cuda::std::abs(acc(bc[0], bc[1], t, c) - ref(t, c)),
+                  1e-3f * (1.0f + cuda::std::abs(ref(t, c))))
+            << "stream (" << bc[0] << "," << bc[1] << ") t=" << t << " c=" << c;
+      }
+    }
+  }
 }
 
 // With real input and a real filter, the CUDA channelizer paths that run a
