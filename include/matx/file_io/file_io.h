@@ -34,9 +34,11 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 // #include <cudf/table/table.hpp>
 // #include <cudf/io/csv.hpp>
 // #include <cudf/types.hpp>
@@ -52,6 +54,20 @@
 
 namespace matx {
 namespace detail {
+
+template <typename TensorType>
+pybind11::array MatVariableToNumpy(MatXPybind &python, const TensorType &tensor)
+{
+  return python.TensorViewToNumpy(tensor);
+}
+
+template <typename... TensorTypes>
+pybind11::array MatVariableToNumpy(MatXPybind &python, const std::variant<TensorTypes...> &tensor)
+{
+  return std::visit([&python](const auto &value) -> pybind11::array {
+    return python.TensorViewToNumpy(value);
+  }, tensor);
+}
 
 inline void SaveMatDictionary(const pybind11::dict &variables, const std::string &filename)
 {
@@ -286,39 +302,31 @@ auto read_mat(const std::string fname,
 }
 
 /**
- * @brief Copy a tensor into a MAT variable dictionary
- * @param variables Dictionary to update
- * @param name MATLAB variable name
- * @param tensor Tensor with host-accessible data and completed writes
- * @pre Python is initialized and the caller holds the GIL
+ * @brief Write a map of named tensors to one MAT file
+ * @tparam TensorType Tensor type or variant of tensor types stored in the map
+ * @param tensors Map of variable names to tensors
+ * @param filename MAT file to write or replace
+ * @pre Tensor data is host-accessible and any pending writes have finished
+ * @throws matx::detail::matxException If a name is empty, starts with an underscore, or contains a NUL byte
+ * @throws pybind11::error_already_set If a name cannot be encoded for the MAT file
  */
 template <typename TensorType>
-void add_mat_variable(pybind11::dict &variables, const std::string &name,
-                      const TensorType &tensor)
-{
-  variables[name.c_str()] = detail::MatXPybind::TensorViewToNumpy(tensor);
-}
-
-/**
- * @brief Write a dictionary of named variables to one MAT file
- * @param variables Dictionary of names and values to save
- * @param filename MAT file to write or replace
- * @pre Python is initialized and the caller holds the GIL
- * @throws pybind11::type_error If a key is not a string
- * @throws pybind11::value_error If a name is empty or starts with an underscore
- */
-inline void write_mat(const pybind11::dict &variables, const std::string &filename)
+void write_mat(const std::map<std::string, TensorType> &tensors,
+               const std::string &filename)
 {
   MATX_NVTX_START("", matx::MATX_NVTX_LOG_API)
 
-  for (const auto &variable : variables) {
-    if (!pybind11::isinstance<pybind11::str>(variable.first)) {
-      throw pybind11::type_error("MAT variable names must be strings");
+  detail::MatXPybind python;
+  pybind11::dict variables;
+  for (const auto &[name, tensor] : tensors) {
+    if (name.empty() || name.front() == '_' || name.find('\0') != std::string::npos) {
+      MATX_THROW(matxInvalidParameter,
+                 "MAT variable names must be nonempty, must not start with '_', and must not contain NUL bytes");
     }
-    const auto name = variable.first.cast<std::string>();
-    if (name.empty() || name.front() == '_') {
-      throw pybind11::value_error("MAT variable names must be nonempty and cannot start with '_'");
-    }
+    const pybind11::str key(name);
+    // Check SciPy's MAT-file name encoding before it opens the output file
+    key.attr("encode")("latin1");
+    variables[key] = detail::MatVariableToNumpy(python, tensor);
   }
 
   detail::SaveMatDictionary(variables, filename);
@@ -346,7 +354,7 @@ void write_mat(const TensorType &t, const std::string fname,
 
   detail::MatXPybind python;
   pybind11::dict variables;
-  add_mat_variable(variables, var, t);
+  variables[var.c_str()] = python.TensorViewToNumpy(t);
   detail::SaveMatDictionary(variables, fname);
 }
 

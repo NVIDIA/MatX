@@ -9,16 +9,17 @@ Write one or more variables to a MAT file
    Enable file I/O with ``-DMATX_EN_FILEIO=ON`` and install NumPy and SciPy
 
 The tensor overload writes one variable under the name passed in ``var``.
-The dictionary overload writes the named variables from a ``pybind11::dict``.
-It rejects non-string keys, empty names, and names starting with ``_`` before
-opening the output file. Both overloads replace an existing file at the given
-path when writing.
+The map overload writes each entry as a named variable. A map of tensors can
+hold different shapes of one C++ tensor type. Use a ``std::variant`` as the map
+value type to mix tensor types or ranks. Map keys must be nonempty UTF-8 names
+with characters representable in Latin-1, without embedded NUL bytes or a leading
+``_``. MatX checks these names before opening the output file. Both overloads
+replace an existing file at the given path.
 
 
 .. versionadded:: 0.3.0
 .. doxygenfunction:: write_mat(const TensorType &t, const std::string fname, const std::string var)
-.. doxygenfunction:: write_mat(const pybind11::dict &variables, const std::string &filename)
-.. doxygenfunction:: add_mat_variable(pybind11::dict &variables, const std::string &name, const TensorType &tensor)
+.. doxygenfunction:: write_mat(const std::map<std::string, TensorType> &tensors, const std::string &filename)
 
 Examples
 ~~~~~~~~
@@ -29,31 +30,21 @@ Examples
    :end-before: example-end write_mat-test-1
    :dedent:
 
-To save two tensors in one file, hold the GIL when creating, using, or
-destroying Python objects. Reuse the active Python interpreter if your
-application or an earlier MatX file I/O call has already started it. Otherwise,
-create a ``pybind11::scoped_interpreter`` before the dictionary and keep it alive
-until the Python objects have been destroyed.
-
-.. code-block:: cpp
-
-   pybind11::dict variables;
-
-Add the tensors under distinct MATLAB variable names. The helper copies the
-values, so the source tensors can go out of scope before saving. The tensor
-memory must be host-accessible and any pending GPU writes must finish before
-the copy.
+To save two tensors in one file, pass a map from MATLAB variable names to the
+tensors. The tensor data must be host-accessible, and any pending GPU writes
+must finish before the call.
 
 .. literalinclude:: ../../../test/00_io/FileIOTests.cu
    :language: cpp
-   :start-after: example-begin write_mat-dictionary-add
-   :end-before: example-end write_mat-dictionary-add
+   :start-after: example-begin write_mat-map
+   :end-before: example-end write_mat-map
    :dedent:
 
-Write the populated dictionary to a path such as ``"arrays_out.mat"``.
+To save a ``float`` matrix and an ``int16_t`` tensor of rank three together,
+declare a ``std::variant`` containing both tensor types.
 
 .. literalinclude:: ../../../test/00_io/FileIOTests.cu
    :language: cpp
-   :start-after: example-begin write_mat-dictionary-save
-   :end-before: example-end write_mat-dictionary-save
+   :start-after: example-begin write_mat-mixed-map
+   :end-before: example-end write_mat-mixed-map
    :dedent:
