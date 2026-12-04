@@ -128,7 +128,7 @@ class simple_radar_pipeline:
 class ambgfun:
 
     def __init__(self, dtype: str, size: List[int]):
-        cp.random.seed(1234)
+        np.random.seed(1234)
         self.size = size
         self.dtype = dtype
         os.environ['CUPY_CACHE_DIR'] = "/tmp"

@@ -230,7 +230,6 @@ inline SolverInfoMemory ResolveSolverInfoMemory(int *data, ExecutorKind kind, in
       MATX_THROW(matxInvalidParameter,
                  "Solver status: CUDA solvers need the status tensor in device memory or host-pinned memory, not managed memory");
   }
-  return {};
 }
 
 /** Shared state behind a SolverStatus handle, and the logic behind its members */

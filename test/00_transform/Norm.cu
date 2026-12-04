@@ -85,6 +85,35 @@ class NormalizeTestFloatNonComplexNonHalfAllExecs: public NormTestFloatTypes<Ten
 TYPED_TEST_SUITE(NormTestFloatTypes, MatXTypesFloatNonComplexAllExecs);
 TYPED_TEST_SUITE(NormalizeTestFloatNonComplexNonHalfAllExecs, MatXFloatNonComplexNonHalfTypesAllExecs);
 
+TEST(NormPybindTest, CopiesNumpyIntoUninitializedTensors)
+{
+  detail::MatXPybind pb;
+
+  pybind11::array_t<float> scalar(pybind11::array::ShapeContainer{});
+  *scalar.mutable_data() = 7.5f;
+  tensor_t<float, 0> scalar_tensor;
+  ASSERT_FALSE(scalar_tensor.IsInitialized());
+  pb.NumpyToTensorView(scalar_tensor, scalar);
+  ASSERT_TRUE(scalar_tensor.IsInitialized());
+  EXPECT_FLOAT_EQ(scalar_tensor(), 7.5f);
+
+  pybind11::array_t<float> matrix({2, 3});
+  for (int i = 0; i < 6; ++i) {
+    matrix.mutable_data()[i] = static_cast<float>(i + 1);
+  }
+  tensor_t<float, 2> matrix_tensor;
+  ASSERT_FALSE(matrix_tensor.IsInitialized());
+  pb.NumpyToTensorView(matrix_tensor, matrix);
+  ASSERT_TRUE(matrix_tensor.IsInitialized());
+  ASSERT_EQ(matrix_tensor.Size(0), 2);
+  ASSERT_EQ(matrix_tensor.Size(1), 3);
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      EXPECT_FLOAT_EQ(matrix_tensor(i, j), static_cast<float>(i * 3 + j + 1));
+    }
+  }
+}
+
 
 TYPED_TEST(NormTestFloatTypes, VectorL1)
 {
