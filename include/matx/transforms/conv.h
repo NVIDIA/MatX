@@ -210,7 +210,9 @@ inline void matxDirectConv1DInternal(OutputType &o, const InType &i,
   // number below was chosen arbitrarily.  Cannot be more than 65536.
   num_blocks = cuda::std::min(num_blocks, 10000U);
 
-  unsigned int grid_size = static_cast<unsigned int>(TotalSize(i)/i.Size(i.Rank() - 1));
+  // Batches go in grid.x. Count them from the leading extents: the input's
+  // total size can exceed index_t even when each extent fits.
+  unsigned int grid_size = static_cast<unsigned int>(detail::BatchCount(i));
 
   dim3 gsize(grid_size, num_blocks);
   constexpr int EPT = 4;
@@ -313,10 +315,13 @@ void matxDirectConv2DInternal(OutputType &o, In1Type &in1,
   const int ILPY = 8;
 
   dim3 threads(BLOCK_X, BLOCK_Y, 1);
-  int num_batch = int(TotalSize(o) / o.Size(Rank-1) / (o.Size(Rank-2)));
+  // Count batches from the leading extents: the output's total size can exceed
+  // index_t even when each extent fits. The kernel loops over batches in steps
+  // of gridDim.z, so grid.z is capped at its 65535 limit.
+  int num_batch = static_cast<int>(detail::BatchCount(o, /*inner_dims=*/2));
   dim3 blocks( int( (o.Size(Rank-1) + threads.x - 1 ) / threads.x),
                int((o.Size(Rank-2) + (threads.y * ILPY) - 1 ) / (threads.y * ILPY)),
-               num_batch);
+               cuda::std::min(num_batch, 65535));
 
   Conv2D<OutputType, In1Type, In2Type, BLOCK_X, BLOCK_Y, FILTER_SHARED_X, FILTER_SHARED_Y, FILTER_REG_X, FILTER_REG_Y, ILPY><<<blocks, threads, 0, stream>>>(o, in1, in2, mode, num_batch);
 #endif

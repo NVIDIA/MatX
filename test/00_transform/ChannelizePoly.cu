@@ -41,6 +41,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 using namespace matx;
@@ -1609,7 +1610,7 @@ TEST(ChannelizePoly, FusedRadixPow2Strided)
               config::NRows, Decimation == Channels, false,
               OutOp, InOp, FilterOp, Scalar>
               <<<grid, config::Threads, smem, cuda_exec.getStream()>>>(
-                  output, input, filter, rows_per_cta, Decimation, offset);
+                  output, input, filter, rows_per_cta, Decimation, offset, index_t{0});
         } else {
           channelize_poly_impl<OutOp, InOp, FilterOp, Scalar>(
               output, input, filter, Channels, Decimation, cuda_exec.getStream(), offset);
@@ -3058,5 +3059,145 @@ TEST(ChannelizePoly, TiledIndexWidthNearInt32Limit)
       EXPECT_NEAR(output(row, c).imag(), expected.imag(), tolerance) << "row=" << row;
     }
   }
+  MATX_EXIT_HANDLER();
+}
+
+// The CUDA filter kernels put the batch in grid.z, which allows at most 65535
+// blocks, so a larger batch runs as several launches, each adding its first
+// batch to blockIdx.z. Every backend must cover every batch: rows on both sides
+// of the chunk boundary are compared against single-row results. The public
+// operator also runs inside a larger expression, where an error could not be
+// caught (PreRun is noexcept); with chunked launches there is none to raise.
+TEST(ChannelizePoly, CudaBatchesBeyondOneLaunch)
+{
+  MATX_ENTER_HANDLER();
+  namespace cp = detail::cpoly;
+  cudaExecutor exec{};
+  using CT = cuda::std::complex<float>;
+  const index_t rows = cp::MaxCudaBatches + 7, n = 32;  // two launches
+  const index_t check_rows[] = {0, cp::MaxCudaBatches - 1, cp::MaxCudaBatches, rows - 1};
+
+  auto x_storage = make_tensor<float>({rows, n});
+  for (index_t r = 0; r < rows; r++) {
+    for (index_t i = 0; i < n; i++) {
+      x_storage(r, i) = std::sin(0.01f * static_cast<float>((r % 97 + 1) * i)) +
+                        0.001f * static_cast<float>(r % 13);
+    }
+  }
+  detail::base_type_t<decltype(x_storage)> x = x_storage;
+
+  struct Cfg { index_t M, D, L; };
+  // Covers the fused small, M = 2 and radix bodies, the shared-memory and tiled
+  // kernels, and the generic kernel.
+  for (Cfg cfg : {Cfg{8, 8, 32}, Cfg{8, 4, 32}, Cfg{64, 32, 511}, Cfg{6, 6, 24},
+                  Cfg{2, 1, 16}, Cfg{2, 2, 16}}) {
+    SCOPED_TRACE(::testing::Message() << "M=" << cfg.M << " D=" << cfg.D << " L=" << cfg.L);
+    const index_t M = cfg.M, D = cfg.D, T = (n + D - 1) / D;
+    auto h = make_tensor<float>({cfg.L});
+    for (index_t k = 0; k < cfg.L; k++) {
+      h(k) = std::cos(0.1f * static_cast<float>(k)) / static_cast<float>(cfg.L);
+    }
+
+    // Single-row references.
+    auto ref = make_tensor<CT>({4, T, M});
+    for (int c = 0; c < 4; c++) {
+      auto row = slice<1>(x_storage, {check_rows[c], 0}, {matxDropDim, matxEnd});
+      auto ref_row = slice<2>(ref, {c, 0, 0}, {matxDropDim, matxEnd, matxEnd});
+      (ref_row = channelize_poly(row, h, M, D)).run(exec);
+    }
+    exec.sync();
+    auto expect_rows = [&](auto &&value_at, const char *what) {
+      for (int c = 0; c < 4; c++) {
+        for (index_t t = 0; t < T; t++) {
+          for (index_t ch = 0; ch < M; ch++) {
+            const CT expected = ref(c, t, ch);
+            EXPECT_LT(cuda::std::abs(value_at(check_rows[c], t, ch) - expected),
+                      2e-4f * (1.0f + cuda::std::abs(expected)))
+                << what << ": row=" << check_rows[c] << " t=" << t << " c=" << ch;
+          }
+        }
+      }
+    };
+
+    auto y_storage = make_tensor<CT>({rows, T, M});
+    detail::base_type_t<decltype(y_storage)> y = y_storage;
+    using OutOp = decltype(y);
+    using InOp = decltype(x);
+    using FilterOp = decltype(h);
+
+    // Each backend that can run this configuration.
+    std::vector<cp::Plan> plans(3);
+    plans[0].backend = cp::Backend::Fused;
+    plans[1].backend = cp::Backend::Smem;
+    plans[2].backend = cp::Backend::Tiled;
+    plans[2].tiled = cp::SmemTiledPlanWithLayout(y, x, h, D, cp::SmemTiledNout,
+                                                 cp::SmemTiledFilterLayout::Full);
+    plans.push_back(cp::Plan{});  // Generic
+    int launched = 0;
+    for (const auto &p : plans) {
+      if (!cp::PlanIsLaunchable<OutOp, InOp, FilterOp, float>(p, y, x, h, M, D)) {
+        continue;
+      }
+      SCOPED_TRACE(::testing::Message() << "backend=" << static_cast<int>(p.backend));
+      launched++;
+      (y_storage = CT{9, -9}).run(exec);
+      cp::ExecutePlan<OutOp, InOp, FilterOp, float>(p, y, x, h, M, D, exec.getStream());
+      MATX_CUDA_CHECK_LAST_ERROR();
+      exec.sync();
+      expect_rows([&](index_t r, index_t t, index_t ch) { return y_storage(r, t, ch); }, "plan");
+    }
+    EXPECT_GE(launched, 2);
+
+    // Public operator, assigned directly and inside a larger expression.
+    (y_storage = channelize_poly(x_storage, h, M, D)).run(exec);
+    exec.sync();
+    expect_rows([&](index_t r, index_t t, index_t ch) { return y_storage(r, t, ch); }, "direct");
+    auto y_neg = make_tensor<CT>({rows, T, M});
+    (y_neg = -channelize_poly(x_storage, h, M, D)).run(exec);
+    exec.sync();
+    expect_rows([&](index_t r, index_t t, index_t ch) { return -y_neg(r, t, ch); }, "nested");
+  }
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  MATX_EXIT_HANDLER();
+}
+
+// The real-input path stages filtered data in the complex output viewed as
+// twice as many reals with doubled strides, which doubles every offset. It does
+// so only when every row starts at or after the first element and the doubled
+// offsets fit offset_t; otherwise the channelizer allocates a temporary. With a
+// 32-bit offset_t (MATX_BUILD_32_BIT_STRIDES), a 1.2e9-element batch stride
+// does not fit once doubled. The views are never read, so their strides can
+// exceed their allocation.
+TEST(ChannelizePoly, RealScratchViewFitsOffsetRange)
+{
+  MATX_ENTER_HANDLER();
+  using CT = cuda::std::complex<float>;
+  auto store = make_tensor<CT>({64});
+  const index_t shape[3] = {2, 4, 8};
+  const offset_t dense[3] = {32, 8, 1};
+  auto out_dense = make_tensor<CT>(store.Data(), shape, dense);
+  EXPECT_TRUE(detail::cpoly::RealScratchViewFits(out_dense));
+
+  const offset_t wide = 1200000000;  // fits int32; doubled, it does not
+  const offset_t strided[3] = {wide, 8, 1};
+  auto out_wide = make_tensor<CT>(store.Data(), shape, strided);
+  EXPECT_EQ(detail::cpoly::RealScratchViewFits(out_wide),
+            std::in_range<offset_t>(2LL * wide));
+
+  // 64-bit strides in every build, so these views are the same everywhere.
+  using WideStrides = tensor_desc_cr_ds_t<index_t, long long, 3>;
+  // Reversed batches: the last batch starts before the first element. With a
+  // 32-bit offset_t its doubled start (-2147483652) is below INT32_MIN even
+  // though the end of its row is in range.
+  auto out_reversed = make_tensor<CT>(
+      store.Data(), WideStrides{cuda::std::array<index_t, 3>{3, 1, 7},
+                                cuda::std::array<long long, 3>{-536870913LL, 7, 1}});
+  EXPECT_FALSE(detail::cpoly::RealScratchViewFits(out_reversed));
+  // A singleton batch dimension with a huge stride: doubling it would overflow
+  // even a 64-bit offset, so the check must not compute it.
+  auto out_huge = make_tensor<CT>(
+      store.Data(), WideStrides{cuda::std::array<index_t, 3>{1, 4, 8},
+                                cuda::std::array<long long, 3>{1LL << 62, 8, 1}});
+  EXPECT_FALSE(detail::cpoly::RealScratchViewFits(out_huge));
   MATX_EXIT_HANDLER();
 }

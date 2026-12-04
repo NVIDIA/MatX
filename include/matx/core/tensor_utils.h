@@ -89,6 +89,31 @@ namespace matx
     }
   }
 
+  namespace detail {
+  /**
+   * @brief Number of batches of a transform over the last inner_dims dimensions
+   * of op: the product of its other (leading) extents.
+   *
+   * The count must itself fit index_t. That always holds with a 64-bit index_t,
+   * and for storage-backed operands when offset_t is also 32-bit. With
+   * MATX_BUILD_32_BIT_SIZES (32-bit index_t, 64-bit offset_t) it means fewer
+   * than 2^31 batches, which the kernels' index_t batch indexing assumes too.
+   *
+   * @param op Operator
+   * @param inner_dims Number of trailing dimensions each batch covers
+   * @return Batch count
+   */
+  template <typename Op>
+  index_t BatchCount(const Op &op, int inner_dims = 1)
+  {
+    index_t batches = 1;
+    for (int d = 0; d < op.Rank() - inner_dims; d++) {
+      batches *= op.Size(d);
+    }
+    return batches;
+  }
+  } // namespace detail
+
 
   /**
    * @brief finds the size of the largest dim of the tensor
