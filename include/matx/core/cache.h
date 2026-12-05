@@ -817,10 +817,11 @@ __MATX_INLINE__ matxCache_t &GetCache() {
 // function does not clear the allocator cache (i.e., allocations made with matxAlloc
 // other than those created to support transforms).
 // To free the allocator cache, use matx::FreeAllocations().
-// The cuFFT workspaces cached for each stream are freed without using their
-// streams, which may already be destroyed: each CUDA context that owned one of
-// those streams is synchronized first, so this function blocks until that
-// context's outstanding work completes.
+// The workspaces cached for each stream, which FFTs and several other
+// transforms share, are freed without using their streams, which may already
+// be destroyed: each CUDA context that owned one of those streams is
+// synchronized first, so this function blocks until that context's
+// outstanding work completes.
 MATX_VISIBILITY_DEFAULT
 __MATX_INLINE__ void ClearCaches() {
   detail::GetCache().ClearAll();
