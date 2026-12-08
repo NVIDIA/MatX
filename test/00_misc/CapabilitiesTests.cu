@@ -35,6 +35,7 @@
 #include "gtest/gtest.h"
 
 #include <cuda/std/tuple>
+#include <vector>
 
 using namespace matx;
 
@@ -198,13 +199,14 @@ TEST(CapabilitiesTests, JITSupportChecksEPTRange)
   EXPECT_FALSE(jit_supported(op));
 }
 
-TEST(CapabilitiesTests, JITTensorEPTSupportsBroadcastAndAlignedRows)
+TEST(CapabilitiesTests, TensorEPTSupportsBroadcastAndAlignedRows)
 {
   using detail::ElementsPerThread;
   const detail::DeviceAttributes attrs{};
   const detail::EPTQueryInput jit_query{true, attrs};
   const detail::EPTQueryInput cuda_query{false, attrs};
   const auto check = [&]<typename T>() {
+    const auto cuda_width = static_cast<ElementsPerThread>(cuda_query.max_vec_width_bytes / sizeof(T));
     // Non-owning host views make these capability checks independent of CUDA.
     alignas(512) static T data[4096]{};
     auto model = make_tensor<T>(data, {512});
@@ -218,7 +220,7 @@ TEST(CapabilitiesTests, JITTensorEPTSupportsBroadcastAndAlignedRows)
       ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, jit_query),
                   ElementsPerThread::ONE, ElementsPerThread::THIRTY_TWO);
       ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, cuda_query),
-                  ElementsPerThread::ONE, ElementsPerThread::ONE);
+                  ElementsPerThread::ONE, cuda_width);
       auto cloned_expression = clone<2>(conj(model), shape);
       ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(cloned_expression, jit_query),
                   ElementsPerThread::ONE, ElementsPerThread::ONE);
@@ -228,7 +230,7 @@ TEST(CapabilitiesTests, JITTensorEPTSupportsBroadcastAndAlignedRows)
     ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view3, jit_query),
                 ElementsPerThread::ONE, ElementsPerThread::THIRTY_TWO);
     ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view3, cuda_query),
-                ElementsPerThread::ONE, ElementsPerThread::ONE);
+                ElementsPerThread::ONE, cuda_width);
 
     const struct {
       index_t rows;
@@ -254,7 +256,8 @@ TEST(CapabilitiesTests, JITTensorEPTSupportsBroadcastAndAlignedRows)
       ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, jit_query),
                   ElementsPerThread::ONE, c.max_ept);
       ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, cuda_query),
-                  ElementsPerThread::ONE, ElementsPerThread::ONE);
+                  ElementsPerThread::ONE, static_cast<ElementsPerThread>(
+                      std::min(static_cast<int>(cuda_width), static_cast<int>(c.max_ept))));
     }
   };
   check.template operator()<cuda::std::complex<float>>();
@@ -406,4 +409,125 @@ TEST(CapabilitiesTests, CapabilityParamsExposeCompileTimeDefaults)
   EXPECT_EQ(Params::ept, detail::ElementsPerThread::FOUR);
   EXPECT_TRUE(Params::jit);
   EXPECT_TRUE(Params::unit_stride_last);
+}
+
+TEST(CapabilitiesTests, CudaTensorEPTChecksEveryRowAlignment)
+{
+  using detail::ElementsPerThread;
+  const auto check = [&]<typename T>() {
+    alignas(512) static T data[4096]{};
+    for (int cc : {9, 10}) {
+      detail::DeviceAttributes attrs{};
+      attrs.cc_major = cc;
+      const detail::EPTQueryInput query{false, attrs};
+      const int max_width = query.max_vec_width_bytes / sizeof(T);
+      const auto expect_width = [&](const auto &view, int limit) {
+        ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, query),
+                    ElementsPerThread::ONE, static_cast<ElementsPerThread>(std::min(max_width, limit)));
+      };
+      // The radar staging copy: the row and channel pitches preserve alignment.
+      expect_width(make_tensor<T>(data + 16, {64, 2048, 4080}, {8388608, 4096, 1}), 32);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {512, 96, 1}), 32);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {513, 96, 1}), 1);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {514, 96, 1}), 2);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {512, 65, 1}), 1);
+      expect_width(make_tensor<T>(data, {1, 3, 64}, {513, 96, 1}), 32);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {0, 96, 1}), 32);
+      expect_width(make_tensor<T>(data + 1, {2, 3, 64}, {512, 96, 1}), 1);
+      expect_width(make_tensor<T>(data, {2, 3, 66}, {512, 96, 1}), 2);
+      expect_width(make_tensor<T>(data, {2, 3, 64}, {1024, 192, 2}), 1);
+      expect_width(make_tensor<T>(data, {2, 2, 3, 64}, {1024, 512, 96, 1}), 32);
+      expect_width(make_tensor<T>(data, {2, 2, 3, 64}, {1024, 513, 96, 1}), 1);
+      expect_width(make_tensor<T>(data + 512, {2, 3, 64}, {-512, 96, 1}), 32);
+    }
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+  check.template operator()<cuda::std::complex<float>>();
+  check.template operator()<cuda::std::complex<double>>();
+}
+
+namespace {
+
+template <typename T, size_t Rank>
+void CheckPitchedCudaAssignment(const cuda::std::array<index_t, Rank> &shape,
+                                const cuda::std::array<index_t, Rank> &strides,
+                                index_t offset, bool pitched_output)
+{
+  index_t lower = 0, upper = 0, count = 1;
+  for (size_t dim = 0; dim < Rank; ++dim) {
+    const index_t extent = (shape[dim] - 1) * strides[dim];
+    lower += std::min(index_t{0}, extent);
+    upper += std::max(index_t{0}, extent);
+    count *= shape[dim];
+  }
+  constexpr index_t guard = 32;
+  const index_t storage_size = std::max(upper - lower + offset + 2 * guard + 1, count + 2 * guard);
+  auto source_storage = make_tensor<T>({storage_size});
+  auto output_storage = make_tensor<T>({storage_size});
+  const T sentinel{-123};
+  for (index_t i = 0; i < storage_size; ++i) {
+    if constexpr (is_complex_v<T>) {
+      using real_type = typename T::value_type;
+      source_storage(i) = T{static_cast<real_type>(i % 17), static_cast<real_type>(i % 7)};
+    } else {
+      source_storage(i) = static_cast<T>(i % 17);
+    }
+    output_storage(i) = sentinel;
+  }
+  auto descriptor = DefaultDescriptor<Rank>{cuda::std::array<index_t, Rank>(shape),
+                                             cuda::std::array<index_t, Rank>(strides)};
+  auto input = make_tensor<T>(source_storage.Data() + guard + offset - lower, descriptor);
+  auto output = pitched_output
+      ? make_tensor<T>(output_storage.Data() + guard + offset - lower, descriptor)
+      : make_tensor<T>(output_storage.Data() + guard, shape);
+  (output = input + input).run(cudaExecutor{});
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<bool> written(static_cast<size_t>(storage_size), false);
+  for (index_t flat = 0; flat < count; ++flat) {
+    cuda::std::array<index_t, Rank> indices{};
+    index_t remaining = flat;
+    for (int dim = static_cast<int>(Rank) - 1; dim >= 0; --dim) {
+      indices[dim] = remaining % shape[dim];
+      remaining /= shape[dim];
+    }
+    EXPECT_EQ(output(indices), input(indices) + input(indices));
+    index_t position = output.Data() - output_storage.Data();
+    for (size_t dim = 0; dim < Rank; ++dim) position += indices[dim] * output.Stride(static_cast<uint32_t>(dim));
+    written[static_cast<size_t>(position)] = true;
+  }
+  for (index_t i = 0; i < storage_size; ++i) {
+    if (!written[static_cast<size_t>(i)]) EXPECT_EQ(output_storage(i), sentinel);
+  }
+}
+
+} // namespace
+
+TEST(CapabilitiesTests, CudaPitchedAssignmentsPreserveValuesAndPadding)
+{
+  const auto check = [&]<typename T>() {
+    for (bool pitched_output : {false, true}) {
+      for (index_t offset : {0, 1, 2, 4}) {
+        SCOPED_TRACE(::testing::Message() << "offset=" << offset << " pitched_output=" << pitched_output);
+        CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 1>{68}, {1}, offset, pitched_output);
+        CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 68}, {96, 1}, offset, pitched_output);
+        CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 3>{2, 3, 68}, {512, 96, 1}, offset, pitched_output);
+        CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 4>{2, 2, 3, 68}, {1024, 512, 96, 1}, offset, pitched_output);
+      }
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 66}, {96, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 67}, {96, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 64}, {65, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 64}, {66, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 3>{2, 3, 68}, {513, 96, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 3>{2, 3, 68}, {-512, 96, 1}, 0, pitched_output);
+      CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 2>{3, 64}, {192, 2}, 0, pitched_output);
+    }
+    // Zero-stride batch dimensions are valid for broadcast inputs.
+    CheckPitchedCudaAssignment<T>(cuda::std::array<index_t, 3>{2, 3, 64}, {0, 96, 1}, 0, false);
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+  check.template operator()<cuda::std::complex<float>>();
+  check.template operator()<cuda::std::complex<double>>();
 }

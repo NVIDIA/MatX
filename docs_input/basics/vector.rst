@@ -29,6 +29,14 @@ than the vectorization width if it is beneficial. This is common with block-base
 across blocks by processing more data per block. In general, it's better to issue larger loads if possible, so as long as the ILP
 is equal to or larger than the vectorization width, the load/store width will be the largest vectorizable width.
 
+CUDA tensor rows do not need to be packed contiguously with one another to vectorize. Both ``cudaExecutor`` and
+``CUDAJITExecutor`` require a unit-stride final dimension, an aligned base pointer, and a final-dimension length
+divisible by the selected EPT. Every outer stride whose dimension has more than one element must also be divisible
+by EPT so that each row starts at a compatible alignment. Zero outer strides allow broadcast inputs; strides on
+singleton dimensions do not affect alignment. Incompatible layouts reduce EPT, potentially to scalar execution.
+Normal CUDA vector widths remain limited by the target device; this does not enable vectorization for operators
+that otherwise forbid it.
+
 Limitations
 -----------
 

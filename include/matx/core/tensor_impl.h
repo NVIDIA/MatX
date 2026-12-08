@@ -1391,13 +1391,6 @@ MATX_IGNORE_WARNING_POP_GCC
           }
         }
 
-        // Non-JIT dispatch still requires a contiguous tensor. JIT tensors index
-        // each row by its strides, so broadcast and padded rows can vectorize
-        // when every row starts at a compatible alignment.
-        if (!in.jit && !IsContiguous()) {
-          return cuda::std::array<detail::ElementsPerThread, 2>{detail::ElementsPerThread::ONE, detail::ElementsPerThread::ONE};
-        }
-
         if constexpr (sizeof(T) != alignment_by_type<T>()) {
           // If the alignment of the type does not match sizeof(T), then the logic
           // below will not necessarily work. It would generally work if alignment_by_type<T>() < sizeof(T),
@@ -1410,12 +1403,12 @@ MATX_IGNORE_WARNING_POP_GCC
           int width = in.jit ? 32 : in.max_vec_width_bytes / type_width_bytes;
           while (width > 1) {
             bool aligned_rows = true;
-            if (in.jit) {
-              for (int dim = 0; dim < Rank() - 1; ++dim) {
-                if (Size(dim) > 1 && Stride(dim) % width != 0) {
-                  aligned_rows = false;
-                  break;
-                }
+            // Both CUDA executors apply outer strides before the vector load.
+            // Padded and broadcast rows are safe when every row stays aligned.
+            for (int dim = 0; dim < Rank() - 1; ++dim) {
+              if (Size(dim) > 1 && Stride(dim) % width != 0) {
+                aligned_rows = false;
+                break;
               }
             }
             if (((Lsize() % width) == 0) &&                                       // Last dim is a multiple of vector load size
