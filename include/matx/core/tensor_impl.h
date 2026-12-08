@@ -1204,12 +1204,22 @@ MATX_IGNORE_WARNING_POP_GCC
           else {
             return data_.ldata_[offset];
           }
-        } else if constexpr (EPT_int * sizeof(T) <= MAX_VEC_WIDTH_BYTES ) {
-          return *reinterpret_cast<detail::Vector<T, EPT_int>*>(data_.ldata_ + offset);
         } else {
-          detail::Vector<T, EPT_int> vec;
-          vec.template load<EPT_int>(data_.ldata_ + offset);
-          return vec;
+          // A zero-stride input repeats one scalar across the vector lanes. The
+          // scalar address need not satisfy the alignment of a full vector.
+          if constexpr (M > 0 && !CapType::unit_stride_last) {
+            if (Stride(M - 1) == 0) {
+              return detail::Vector<T, EPT_int>{data_.ldata_[offset]};
+            }
+          }
+          if constexpr (EPT_int * sizeof(T) <= MAX_VEC_WIDTH_BYTES) {
+            return detail::Vector<T, EPT_int>{
+                *reinterpret_cast<const detail::Vector<T, EPT_int>*>(data_.ldata_ + offset)};
+          } else {
+            detail::Vector<T, EPT_int> vec;
+            vec.template load<EPT_int>(data_.ldata_ + offset);
+            return vec;
+          }
         }
       }
       else { // Sparse tensor getter
@@ -1386,6 +1396,15 @@ MATX_IGNORE_WARNING_POP_GCC
           return cuda::std::array<detail::ElementsPerThread, 2>{detail::ElementsPerThread::ONE, detail::ElementsPerThread::ONE};
         }
         else {
+          if (Stride(Rank() - 1) == 0) {
+            // Read-only final-dimension broadcasts need one scalar load per
+            // vector, regardless of pointer or outer-stride vector alignment.
+            // SetOp separately prevents vector stores to these destinations.
+            const int width = in.jit ? 32 : in.max_vec_width_bytes / sizeof(T);
+            return cuda::std::array<detail::ElementsPerThread, 2>{
+                detail::ElementsPerThread::ONE,
+                static_cast<detail::ElementsPerThread>(width)};
+          }
           if (Stride(Rank() - 1) != 1) {
             return cuda::std::array<detail::ElementsPerThread, 2>{detail::ElementsPerThread::ONE, detail::ElementsPerThread::ONE};
           }

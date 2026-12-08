@@ -733,6 +733,8 @@ __MATX_INLINE__ std::string make_jit_tensor_struct_str(
         "    const stride_type offset = GetOffsetOptimized<CapType::ept>(indices...);\n" +
         "    if constexpr (CapType::ept == detail::ElementsPerThread::ONE) {\n" +
         "      return ldata_[offset];\n" +
+        "    } else if constexpr (RANK > 0 && strides_[RANK - 1] == 0) {\n" +
+        "      return detail::Vector<T, EPT_int>{ldata_[offset]};\n" +
         "    } else if constexpr (EPT_int * sizeof(T) <= MAX_VEC_WIDTH_BYTES ) {\n" +
         "      return *reinterpret_cast<detail::Vector<T, EPT_int>*>(ldata_ + offset);\n" +
         "    } else {\n" +
