@@ -96,7 +96,7 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
   }  
   else if constexpr (RANK == 3) {
     while (nt < max_cta_size) {
-      if (static_cast<index_t>(threads.x) < sizes[2]) {
+      if (static_cast<index_t>(threads.x) * ept < sizes[2]) {
         threads.x *= 2;
       }
       else if (static_cast<index_t>(threads.y) < sizes[1]) {
@@ -114,7 +114,8 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
     }
 
     // launch as many blocks as necessary
-    blocks.x = static_cast<int>((sizes[2] + threads.x - 1) / threads.x);
+    const index_t elements_per_block_x = ept * threads.x;
+    blocks.x = static_cast<int>((sizes[2] + elements_per_block_x - 1) / elements_per_block_x);
     blocks.y = static_cast<int>((sizes[1] + threads.y - 1) / threads.y);
     blocks.z = static_cast<int>((sizes[0] + threads.z - 1) / threads.z);
     
@@ -130,7 +131,7 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
   }  
   else if constexpr (RANK == 4) {
     while (nt < max_cta_size) {
-      if (static_cast<index_t>(threads.x) < sizes[3]) {
+      if (static_cast<index_t>(threads.x) * ept < sizes[3]) {
         threads.x *= 2;
       }
       else if (static_cast<index_t>(threads.y) < sizes[1] * sizes[2]) {
@@ -148,7 +149,8 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
     }
     
     // launch as many blocks as necessary
-    blocks.x = static_cast<int>((sizes[3] + threads.x - 1) / threads.x);
+    const index_t elements_per_block_x = ept * threads.x;
+    blocks.x = static_cast<int>((sizes[3] + elements_per_block_x - 1) / elements_per_block_x);
     blocks.y = static_cast<int>((sizes[1] * sizes[2] + threads.y - 1) / threads.y);
     blocks.z = static_cast<int>((sizes[0] + threads.z - 1) / threads.z);
     
