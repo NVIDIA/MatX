@@ -86,7 +86,7 @@ existing operators do not implicitly become distributed operations.
    "channelize_poly", "|yes|", "|yes|", "|no|", "|no|", "Polyphase channelizer; host path directly computes the per-branch FIR and DFT stages. CUDA has limitations for half-precision outputs; see :ref:`channelize_poly_func`."
    "chirp", "|yes|", "|yes|", "|yes|", "|no|", "Generator expression."
    "chol", "|yes|", "|yes|", "|yes|", "|partial|", "Host support requires the CPU solver backend. CUDAJITExecutor support uses cuSolverDx through MathDx for supported rank 2-4 square float, double, complex-float, and complex-double matrices. Experimental distributedCUDAExecutor support is limited to aligned batch sharding with fully local matrix dimensions. A solver status is supported on host and CUDA executors, not on CUDAJITExecutor or distributedCUDAExecutor."
-   "clone", "|yes|", "|yes|", "|yes|", "|no|", "View expression. JIT tensor clones with a unit-stride final dimension can use multiple elements per thread when row alignment permits, including zero-stride batch dimensions. Cloned operator expressions retain scalar-EPT restrictions."
+   "clone", "|yes|", "|yes|", "|yes|", "|no|", "View expression. CUDA and JIT tensor clones with a unit-stride final dimension can use multiple elements per thread when row alignment permits, including zero-stride batch dimensions. Cloned operator expressions retain scalar-EPT restrictions."
    "concat", "|yes|", "|yes|", "|yes|", "|no|", "View/expression composition."
    "conj", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise expression."
    "conv1d", "|yes|", "|yes|", "|no|", "|no|", "Direct convolution supports host and CUDA executors. FFT convolution can use the CPU FFT backend when enabled."

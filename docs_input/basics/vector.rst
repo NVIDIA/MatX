@@ -35,6 +35,14 @@ when choosing the thread block shape and when counting blocks. Remaining block d
 If a batch grid dimension exceeds CUDA's limit, grid-stride kernels cover the remaining batches with the same
 vectorized last-dimension mapping.
 
+CUDA tensor rows do not need to be packed contiguously with one another to vectorize. Both ``cudaExecutor`` and
+``CUDAJITExecutor`` require a unit-stride final dimension, an aligned base pointer, and a final-dimension length
+divisible by the selected EPT. Every outer stride whose dimension has more than one element must also be divisible
+by EPT so that each row starts at a compatible alignment. Zero outer strides allow broadcast inputs; strides on
+singleton dimensions do not affect alignment. Incompatible layouts reduce EPT, potentially to scalar execution.
+Normal CUDA vector widths remain limited by the target device; this does not enable vectorization for operators
+that otherwise forbid it.
+
 Limitations
 -----------
 
