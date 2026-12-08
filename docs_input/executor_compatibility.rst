@@ -231,3 +231,11 @@ existing operators do not implicitly become distributed operations.
    "arithmetic operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes unary minus and binary ``+``, ``-``, ``*``, ``/``, and ``%`` element-wise operators."
    "comparison operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes ``==``, ``!=``, ``<``, ``<=``, ``>``, and ``>=`` element-wise operators."
    "logical operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes element-wise ``!``, ``&&``, ``||``, ``&``, ``|``, and ``^`` operators."
+
+Zero-stride input broadcasts
+---------------------------
+
+Both ``cudaExecutor`` and ``CUDAJITExecutor`` support final-dimension zero-stride tensor inputs in vectorized
+elementwise assignments. They load a scalar and broadcast it across the vector lanes. Vectorized destination
+stores still require a unit final stride and compatible alignment; assigning to a zero-final-stride tensor
+selects scalar execution and does not guarantee safe overlapping writes.

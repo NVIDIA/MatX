@@ -246,7 +246,7 @@ TEST(CapabilitiesTests, TensorEPTSupportsBroadcastAndAlignedRows)
       {1, 512, 513, 1, 0, ElementsPerThread::THIRTY_TWO},
       {3, 512, 544, 1, 1, ElementsPerThread::ONE},
       {3, 512, 1088, 2, 0, ElementsPerThread::ONE},
-      {3, 512, 1, 0, 0, ElementsPerThread::ONE},
+      {3, 512, 1, 0, 0, ElementsPerThread::THIRTY_TWO},
       {3, 510, 544, 1, 0, ElementsPerThread::TWO},
     };
     for (const auto &c : cases) {
@@ -530,4 +530,146 @@ TEST(CapabilitiesTests, CudaPitchedAssignmentsPreserveValuesAndPadding)
   check.template operator()<double>();
   check.template operator()<cuda::std::complex<float>>();
   check.template operator()<cuda::std::complex<double>>();
+}
+
+
+TEST(CapabilitiesTests, FinalDimensionBroadcastSeparatesReadAndWriteCapabilities)
+{
+  using detail::ElementsPerThread;
+  alignas(512) float data[4096]{};
+  for (int cc : {9, 10}) {
+    detail::DeviceAttributes attrs{};
+    attrs.cc_major = cc;
+    for (bool jit : {false, true}) {
+      const detail::EPTQueryInput query{jit, attrs};
+      const auto width = static_cast<ElementsPerThread>(jit ? 32 : query.max_vec_width_bytes / sizeof(float));
+      // Each row holds a single scalar; neither base nor row pitch is vector-aligned.
+      auto weights = make_tensor<float>(data + 1, {2, 3, 64}, {3, 1, 0});
+      auto output = make_tensor<float>(data + 32, {2, 3, 64});
+      ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(weights, query),
+                  ElementsPerThread::ONE, width);
+      auto load = (output = weights);
+      ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(load, query),
+                  ElementsPerThread::ONE, width);
+      auto store = (weights = output);
+      ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(store, query),
+                  ElementsPerThread::ONE, ElementsPerThread::ONE);
+      EXPECT_FALSE(detail::get_operator_capability<detail::OperatorCapability::UNIT_STRIDE_LAST>(weights));
+    }
+  }
+}
+
+namespace {
+
+template <typename T, typename W, size_t Rank, typename Executor>
+void CheckFinalDimensionBroadcast(const cuda::std::array<index_t, Rank> &shape,
+                                  const cuda::std::array<index_t, Rank> &weight_strides,
+                                  index_t output_offset, const Executor &exec)
+{
+  index_t low = 0, high = 0, count = 1;
+  for (size_t d = 0; d < Rank; ++d) {
+    const index_t extent = (shape[d] - 1) * weight_strides[d];
+    low += std::min(index_t{0}, extent);
+    high += std::max(index_t{0}, extent);
+    count *= shape[d];
+  }
+  // Leave only one scalar at the allocation's end: a vector read of the last
+  // broadcast value must fail memcheck, even if its neighboring values happen to match.
+  auto storage = make_tensor<W>({high - low + 2});
+  for (index_t i = 0; i < storage.Size(0); ++i) {
+    if constexpr (is_complex_v<W>) {
+      using R = typename W::value_type;
+      storage(i) = W{static_cast<R>(i % 5 + 1), static_cast<R>(i % 3)};
+    } else {
+      storage(i) = static_cast<W>(i % 5 + 1);
+    }
+  }
+  auto weights = make_tensor<W>(storage.Data() + 1 - low,
+      DefaultDescriptor<Rank>{cuda::std::array<index_t, Rank>(shape),
+                              cuda::std::array<index_t, Rank>(weight_strides)});
+  auto input = make_tensor<T>(shape);
+  for (index_t i = 0; i < count; ++i) {
+    if constexpr (is_complex_v<T>) {
+      using R = typename T::value_type;
+      input.Data()[i] = T{static_cast<R>(i % 7), static_cast<R>(i % 11)};
+    } else {
+      input.Data()[i] = static_cast<T>(i % 7);
+    }
+  }
+  cuda::std::array<index_t, Rank> strides{};
+  strides[Rank - 1] = 1;
+  for (int d = static_cast<int>(Rank) - 2; d >= 0; --d) {
+    strides[d] = strides[d + 1] * shape[d + 1] + 32;
+  }
+  index_t extent = 1;
+  for (size_t d = 0; d < Rank; ++d) extent += (shape[d] - 1) * strides[d];
+  constexpr index_t guard = 32;
+  auto output_storage = make_tensor<T>({extent + 2 * guard + output_offset});
+  auto output = make_tensor<T>(output_storage.Data() + guard + output_offset,
+      DefaultDescriptor<Rank>{cuda::std::array<index_t, Rank>(shape),
+                              cuda::std::array<index_t, Rank>(strides)});
+  const T sentinel{-123};
+  for (bool copy_only : {false, true}) {
+    for (index_t i = 0; i < output_storage.Size(0); ++i) output_storage(i) = sentinel;
+    if (copy_only) {
+      (output = weights).run(exec);
+    } else {
+      (output = input * weights).run(exec);
+    }
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<bool> written(static_cast<size_t>(output_storage.Size(0)), false);
+    for (index_t flat = 0; flat < count; ++flat) {
+      cuda::std::array<index_t, Rank> idx{};
+      index_t n = flat;
+      for (int d = static_cast<int>(Rank) - 1; d >= 0; --d) {
+        idx[d] = n % shape[d];
+        n /= shape[d];
+      }
+      const T expected = copy_only ? T{weights(idx)} : input(idx) * weights(idx);
+      EXPECT_EQ(output(idx), expected);
+      index_t position = guard + output_offset;
+      for (size_t d = 0; d < Rank; ++d) position += idx[d] * strides[d];
+      written[static_cast<size_t>(position)] = true;
+    }
+    for (index_t i = 0; i < output_storage.Size(0); ++i) {
+      if (!written[static_cast<size_t>(i)]) EXPECT_EQ(output_storage(i), sentinel);
+    }
+  }
+}
+
+} // namespace
+
+TEST(CapabilitiesTests, CudaFinalDimensionBroadcastPreservesValuesAndPadding)
+{
+  const auto check = [&]<typename T, typename W>() {
+    const cudaExecutor exec{};
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 1>{64}, {0}, 0, exec);
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 2>{3, 64}, {1, 0}, 0, exec);
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 3>{2, 3, 64}, {0, 1, 0}, 0, exec);
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 4>{2, 2, 3, 64}, {0, 3, 1, 0}, 0, exec);
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 3>{2, 3, 64}, {3, -1, 0}, 0, exec);
+    CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 3>{2, 3, 64}, {0, 1, 0}, 1, exec);
+    for (index_t length : {66, 67, 68}) {
+      CheckFinalDimensionBroadcast<T, W>(cuda::std::array<index_t, 3>{2, 3, length}, {0, 1, 0}, 0, exec);
+    }
+  };
+  check.template operator()<float, float>();
+  check.template operator()<double, double>();
+  check.template operator()<cuda::std::complex<float>, float>();
+  check.template operator()<cuda::std::complex<double>, double>();
+  check.template operator()<cuda::std::complex<float>, cuda::std::complex<float>>();
+}
+
+TEST(CapabilitiesTests, JitFinalDimensionBroadcastPreservesValuesAndPadding)
+{
+#ifndef MATX_EN_JIT
+  GTEST_SKIP() << "MATX_EN_JIT required for runtime-compiled broadcast coverage";
+#else
+  const CUDAJITExecutor exec{};
+  CheckFinalDimensionBroadcast<float, float>(cuda::std::array<index_t, 1>{64}, {0}, 0, exec);
+  CheckFinalDimensionBroadcast<cuda::std::complex<float>, float>(
+      cuda::std::array<index_t, 3>{2, 3, 64}, {0, 1, 0}, 0, exec);
+  CheckFinalDimensionBroadcast<float, float>(cuda::std::array<index_t, 3>{2, 3, 67}, {0, 1, 0}, 0, exec);
+#endif
 }
