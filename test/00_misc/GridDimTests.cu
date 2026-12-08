@@ -30,7 +30,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 /////////////////////////////////////////////////////////////////////////////////
 
-#include "matx/core/get_grid_dims.h"
+#include "matx.h"
 
 #include "gtest/gtest.h"
 
@@ -236,4 +236,98 @@ TEST(GridDimTests, RejectsInvalidBlockGridDims)
   };
   EXPECT_THROW(oversized_block_reduce_grid(), matx::detail::matxException);
 #endif
+}
+
+TEST(GridDimTests, StandardGridCountsVectorElementsAcrossRanks)
+{
+  const auto check = []<size_t Rank>(const cuda::std::array<index_t, Rank> &sizes,
+                                    index_t ept) {
+    dim3 blocks{}, threads{};
+    detail::get_grid_dims<static_cast<int>(Rank)>(blocks, threads, sizes, ept, 256);
+    const index_t elements_per_block = static_cast<index_t>(threads.x) * ept;
+    // Cover the complete last dimension without launching any empty x blocks.
+    EXPECT_GE(static_cast<index_t>(blocks.x) * elements_per_block, sizes[Rank - 1]);
+    EXPECT_LT(static_cast<index_t>(blocks.x - 1) * elements_per_block, sizes[Rank - 1]);
+    EXPECT_LE(static_cast<index_t>(threads.x) * threads.y * threads.z, 256);
+    EXPECT_LE(threads.z, 64u);
+    // Fill x using vector groups, then use the remaining threads for batching.
+    if (threads.x > 1) {
+      EXPECT_LT(static_cast<index_t>(threads.x / 2) * ept, sizes[Rank - 1]);
+    }
+  };
+  for (index_t ept : {1, 2, 4, 8, 16, 32}) {
+    for (index_t length : {1, 7, 32, 257, 1028, 4096}) {
+      SCOPED_TRACE(::testing::Message() << "EPT=" << ept << " length=" << length);
+      check(cuda::std::array<index_t, 1>{length}, ept);
+      check(cuda::std::array<index_t, 2>{7, length}, ept);
+      check(cuda::std::array<index_t, 3>{5, 7, length}, ept);
+      check(cuda::std::array<index_t, 4>{3, 5, 7, length}, ept);
+    }
+  }
+}
+
+TEST(GridDimTests, VectorizedRankThreeAndFourGridsClampBatchDimensions)
+{
+  dim3 blocks{}, threads{};
+  EXPECT_TRUE(detail::get_grid_dims<3>(
+      blocks, threads, cuda::std::array<index_t, 3>{70000, 70000, 16}, 4, 1));
+  ExpectDim3(blocks, 4, 65535, 65535);
+  EXPECT_TRUE(detail::get_grid_dims<4>(
+      blocks, threads, cuda::std::array<index_t, 4>{70000, 35000, 2, 16}, 4, 1));
+  ExpectDim3(blocks, 4, 65535, 65535);
+}
+
+namespace {
+
+template <size_t Rank>
+void CheckVectorizedGridAssignment(const cuda::std::array<index_t, Rank> &shape,
+                                    int max_threads)
+{
+  index_t count = 1;
+  for (auto size : shape) count *= size;
+  auto input = make_tensor<float>(shape);
+  auto output = make_tensor<float>(shape);
+  for (index_t i = 0; i < count; ++i) {
+    input.Data()[i] = static_cast<float>(i % 1009);
+    output.Data()[i] = -1.0f;
+  }
+  auto assignment = (output = input + input);
+  dim3 blocks{}, threads{};
+  const bool stride = detail::get_grid_dims<static_cast<int>(Rank)>(
+      blocks, threads, shape, 4, max_threads);
+  using Cap = detail::CapabilityParams<detail::ElementsPerThread::FOUR, false, true>;
+  if constexpr (Rank == 3) {
+    if (stride) {
+      detail::matxOpT3StrideKernel<Cap><<<blocks, threads>>>(assignment, shape[0], shape[1], shape[2]);
+    } else {
+      detail::matxOpT3Kernel<Cap><<<blocks, threads>>>(assignment, shape[0], shape[1], shape[2]);
+    }
+  } else {
+    static_assert(Rank == 4);
+    if (stride) {
+      detail::matxOpT4StrideKernel<Cap><<<blocks, threads>>>(assignment, shape[0], shape[1], shape[2], shape[3]);
+    } else {
+      detail::matxOpT4Kernel<Cap><<<blocks, threads>>>(assignment, shape[0], shape[1], shape[2], shape[3]);
+    }
+  }
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  index_t errors = 0;
+  for (index_t i = 0; i < count; ++i) {
+    if (output.Data()[i] != 2.0f * input.Data()[i]) ++errors;
+  }
+  EXPECT_EQ(errors, 0);
+}
+
+} // namespace
+
+TEST(GridDimTests, VectorizedAssignmentsCoverPartialBlocksAndGridStrideBatches)
+{
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 3>{2, 3, 1028}, 256);
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 4>{2, 3, 5, 1028}, 256);
+  // A one-thread block exercises y/z clamping with small allocations.
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 3>{2, 65536, 4}, 1);
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 3>{65536, 1, 4}, 1);
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 4>{2, 257, 256, 4}, 1);
+  CheckVectorizedGridAssignment(cuda::std::array<index_t, 4>{65536, 1, 1, 4}, 1);
 }
