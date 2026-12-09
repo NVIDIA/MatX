@@ -34,6 +34,9 @@
 
 #include "gtest/gtest.h"
 
+#include <cstdint>
+#include <limits>
+
 using namespace matx;
 
 namespace {
@@ -262,6 +265,30 @@ TEST(GridDimTests, StandardGridCountsVectorElementsAcrossRanks)
       check(cuda::std::array<index_t, 2>{7, length}, ept);
       check(cuda::std::array<index_t, 3>{5, 7, length}, ept);
       check(cuda::std::array<index_t, 4>{3, 5, 7, length}, ept);
+    }
+  }
+}
+
+TEST(GridDimTests, RoundsLargeLastDimensionsWithoutSignedOverflow)
+{
+  // Host-only arithmetic: no allocation or kernel launch is needed, even for
+  // dimensions near INT32_MAX. Run with MATX_INDEX_32_BIT to exercise overflow.
+  constexpr index_t max_32_bit_size = std::numeric_limits<int32_t>::max();
+  for (index_t length : {max_32_bit_size - 255, max_32_bit_size - 127, max_32_bit_size}) {
+    for (index_t ept : {1, 2, 4, 8, 16, 32}) {
+      SCOPED_TRACE(::testing::Message() << "length=" << length << " EPT=" << ept);
+      const int64_t span = static_cast<int64_t>(ept) * 256;
+      const auto expected_blocks = static_cast<unsigned int>(
+          (static_cast<int64_t>(length) + span - 1) / span);
+      dim3 blocks{}, threads{};
+      EXPECT_FALSE(detail::get_grid_dims<3>(
+          blocks, threads, cuda::std::array<index_t, 3>{1, 1, length}, ept, 256));
+      ExpectDim3(blocks, expected_blocks, 1, 1);
+      ExpectDim3(threads, 256, 1, 1);
+      EXPECT_FALSE(detail::get_grid_dims<4>(
+          blocks, threads, cuda::std::array<index_t, 4>{1, 1, 1, length}, ept, 256));
+      ExpectDim3(blocks, expected_blocks, 1, 1);
+      ExpectDim3(threads, 256, 1, 1);
     }
   }
 }
