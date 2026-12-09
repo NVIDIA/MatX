@@ -32,11 +32,17 @@
 #pragma once
 
 #include <functional>
+#include <cstddef>
 #include <map>
 #include <mutex>
+#include <source_location>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <nvtx3/nvToolsExt.h>
+#ifdef MATX_NVTX_FLAGS
+#include <nvtx3/nvToolsExtPayload.h>
+#endif
 
 namespace matx
 {
@@ -86,12 +92,69 @@ static const uint32_t nvtxColors[nunNvtxColors] = {
                                              NVTX_WHITE
                                              };
 
-inline uint64_t                      curColorIdx;     ///< counter for rotation of colors for sequential ranges
+// Retained for source compatibility; range colors no longer use this counter.
+inline uint64_t                      curColorIdx;
 inline std::map< int, nvtxRangeId_t> nvtx_eventMap;   ///< map of currently active NVTX ranges
 inline std::mutex                    nvtx_memory_mtx; ///< Mutex protecting updates from map
 
 inline matx_nvxtLogLevels globalNvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_API;
 inline nvtxDomainHandle_t matxDomain = nvtxDomainCreateA("MatX");
+
+namespace detail {
+// Fixed FNV-1a encoding, independent of std::hash, execution order, and endianness.
+inline uint32_t nvtx_source_color(std::string_view file, uint32_t line,
+    std::string_view text)
+{
+  uint32_t hash = 2166136261u;
+  const auto mix = [&hash](uint8_t byte) { hash = (hash ^ byte) * 16777619u; };
+  for (unsigned char byte : file) { mix(byte); }
+  mix(0);
+  for (unsigned int shift = 0; shift < 32; shift += 8) {
+    mix(static_cast<uint8_t>(line >> shift));
+  }
+  for (unsigned char byte : text) { mix(byte); }
+  // Keep channels away from black and white, with fully opaque ARGB alpha.
+  const auto channel = [hash](unsigned int shift) {
+    return 64u + ((hash >> shift) & 0xffu) % 160u;
+  };
+  return 0xff000000u | (channel(0) << 16) | (channel(8) << 8) | channel(16);
+}
+} // namespace detail
+
+#ifdef MATX_NVTX_FLAGS
+namespace detail {
+struct NvtxSourcePayload {
+  nvtxStringHandle_t file;
+  uint32_t line;
+};
+
+inline uint64_t nvtx_source_schema()
+{
+  static const uint64_t id = [] {
+    nvtxPayloadSchemaEntry_t entries[2]{};
+    entries[0].type = NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE;
+    entries[0].name = "file";
+    entries[0].offset = offsetof(NvtxSourcePayload, file);
+    entries[1].type = NVTX_PAYLOAD_ENTRY_TYPE_UINT32;
+    entries[1].name = "line";
+    entries[1].offset = offsetof(NvtxSourcePayload, line);
+    nvtxPayloadSchemaAttr_t attr{};
+    attr.fieldMask = NVTX_PAYLOAD_SCHEMA_ATTR_FIELD_NAME |
+        NVTX_PAYLOAD_SCHEMA_ATTR_FIELD_TYPE |
+        NVTX_PAYLOAD_SCHEMA_ATTR_FIELD_ENTRIES |
+        NVTX_PAYLOAD_SCHEMA_ATTR_FIELD_NUM_ENTRIES |
+        NVTX_PAYLOAD_SCHEMA_ATTR_FIELD_STATIC_SIZE;
+    attr.name = "source location";
+    attr.type = NVTX_PAYLOAD_SCHEMA_TYPE_STATIC;
+    attr.entries = entries;
+    attr.numEntries = 2;
+    attr.payloadStaticSize = sizeof(NvtxSourcePayload);
+    return nvtxPayloadSchemaRegister(matxDomain, &attr);
+  }();
+  return id;
+}
+} // namespace detail
+#endif
 
 //////  macros to ensure custom variable names for every call  ////////
 #define MATX_CONCAT(a, b) MATX_CONCAT_INNER(a, b)
@@ -104,6 +167,9 @@ inline nvtxDomainHandle_t matxDomain = nvtxDomainCreateA("MatX");
 ////////////             Enable NVTX Macros          /////////////////
 
 #ifdef MATX_NVTX_FLAGS
+
+  #define MATX_NVTX_START_SOURCE(message, level, loc) \
+    matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)(__FUNCTION__, message, level, -1, &loc);
 
   ///\todo update to use C++20 runtime fucntion for actual call location
   /// https://en.cppreference.com/w/cpp/utility/source_location
@@ -121,7 +187,7 @@ inline nvtxDomainHandle_t matxDomain = nvtxDomainCreateA("MatX");
                            
   #define MATX_NVTX_RANGE_1( message ) matx::autoCreateNvtxEvent(__FUNCTION__, message );
   #define MATX_NVTX_RANGE_2( message, nvtxLevel ) matx::autoCreateNvtxEvent(__FUNCTION__, message, nvtxLevel );
-  #define MATX_NVTX_RANGE_3( message, nvtxLevel, id) matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( __FUNCTION__, message, nvtxLevel, id );
+  #define MATX_NVTX_RANGE_3( message, nvtxLevel, id) matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( __FUNCTION__, message, nvtxLevel, id, std::source_location::current() );
   
   #define MATX_NVTX_RANGE_X(x,A,B,C,FUNC, ...)  FUNC 
   
@@ -138,6 +204,8 @@ inline nvtxDomainHandle_t matxDomain = nvtxDomainCreateA("MatX");
 
 ////////////             Disable NVTX Macros          /////////////////
 #else
+
+  #define MATX_NVTX_START_SOURCE(message, level, loc)
 
   #define MATX_NVTX_1( message );
   #define MATX_NVTX_2( message, customId );
@@ -259,10 +327,14 @@ class NvtxEvent
   ///                    which uses function name instead
   ///\param nvtxLevel    level of NVTX events to use higher number reduces scope
   ///\param registerId   customID (integer) used to reference ranges you wish to manually end
+  ///\param source       optional caller location attached as structured payload attributes
+  ///\param colorSource  caller location used for color when no payload location is supplied
 
   ///
   ////////////////////////////////////////////////////////////////////////////////
-  NvtxEvent( std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER, int registerId = -1 )
+  NvtxEvent( std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER, int registerId = -1,
+      const std::source_location *source = nullptr,
+      std::source_location colorSource = std::source_location::current() )
   {
     userHandle_ = -1;
     persistent_ = false;
@@ -272,10 +344,7 @@ class NvtxEvent
       return;
     }
     
-    uint32_t curColor = nvtxColors[ curColorIdx % nunNvtxColors];
-    curColorIdx++;
-
-    nvtxEventAttributes_t eventAttrib;
+    nvtxEventAttributes_t eventAttrib{};
 
     // default event info
     eventAttrib.version     = NVTX_VERSION;
@@ -283,8 +352,9 @@ class NvtxEvent
     eventAttrib.colorType   = NVTX_COLOR_ARGB;
     eventAttrib.messageType = NVTX_MESSAGE_TYPE_ASCII;
 
-    // set custom color
-    eventAttrib.color = curColor;
+    const auto &location = source != nullptr ? *source : colorSource;
+    eventAttrib.color = detail::nvtx_source_color(location.file_name(), location.line(),
+        message.empty() ? functionName : message);
 
     // set message, if no message provided use the calling funciton as name
     if( message != "" )
@@ -297,6 +367,17 @@ class NvtxEvent
     }
 
     persistent_ = false;
+
+#ifdef MATX_NVTX_FLAGS
+    detail::NvtxSourcePayload sourcePayload{};
+    nvtxPayloadData_t payloadData{};
+    if (source != nullptr) {
+      sourcePayload.file = nvtxDomainRegisterStringA(matxDomain, source->file_name());
+      sourcePayload.line = source->line();
+      NVTX_PAYLOAD_EVTATTR_SET_DATA(eventAttrib, &payloadData,
+          detail::nvtx_source_schema(), &sourcePayload, sizeof(sourcePayload));
+    }
+#endif
     
     // save the id
     rangeId_ = nvtxDomainRangeStartEx(matxDomain, &eventAttrib);
@@ -309,6 +390,13 @@ class NvtxEvent
       registerEvent( registerId, rangeId_ );
     }
 
+  }
+
+  // Pass a location value from macros without taking the address of a temporary.
+  NvtxEvent(std::string functionName, std::string message, matx_nvxtLogLevels level,
+      int registerId, std::source_location source)
+      : NvtxEvent(std::move(functionName), std::move(message), level, registerId, &source)
+  {
   }
 
   NvtxEvent( [[maybe_unused]] int invalidClass )
@@ -349,11 +437,12 @@ class NvtxEvent
 ///\brief Utility Function to create an NVTX range with a unique ID and return it
 ///
 ////////////////////////////////////////////////////////////////////////////////
-[[maybe_unused]] static int autoCreateNvtxEvent(std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER)
+[[maybe_unused]] static int autoCreateNvtxEvent(std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER,
+    std::source_location source = std::source_location::current())
 {
   int newID = matx::getNVTX_Range_ID();
   
-  [[maybe_unused]] matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( functionName, message, nvtxLevel, newID );
+  [[maybe_unused]] matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( functionName, message, nvtxLevel, newID, &source );
   
   return newID;
   

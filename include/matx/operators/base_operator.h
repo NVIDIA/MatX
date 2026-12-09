@@ -234,10 +234,12 @@ namespace matx
          *
          * @tparam Ex Executor type
          * @param ex Executor
+         * @param loc Source location of the caller, captured automatically
          */
         template <typename Ex>
-        __MATX_INLINE__ void run (Ex &&ex) {
-          MATX_NVTX_START(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API)
+        __MATX_INLINE__ void run (Ex &&ex,
+            [[maybe_unused]] std::source_location loc = std::source_location::current()) {
+          MATX_NVTX_START_SOURCE(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API, loc)
           static_assert(is_executor_t<Ex>(), "Ex must be a MatX executor type");
 
           auto tp = static_cast<T *>(this);
@@ -364,11 +366,13 @@ namespace matx
          * @brief Launch kernel in a GPU stream
          *
          * @param stream CUDA stream
+         * @param loc Source location of the caller, captured automatically
          */
-        __MATX_INLINE__ void run(cudaStream_t stream = 0)
+        __MATX_INLINE__ void run(cudaStream_t stream = 0,
+            std::source_location loc = std::source_location::current())
         {
-          MATX_NVTX_START(detail::get_type_str(*static_cast<T *>(this)), matx::MATX_NVTX_LOG_API)
-          run(cudaExecutor{stream, false});
+          MATX_NVTX_START_SOURCE(detail::get_type_str(*static_cast<T *>(this)), matx::MATX_NVTX_LOG_API, loc)
+          run(cudaExecutor{stream, false}, loc);
         }
 
         /**
@@ -376,12 +380,14 @@ namespace matx
          *
          * @param ev CUDA event
          * @param stream CUDA stream
+         * @param loc Source location of the caller, captured automatically
          */
-        __MATX_INLINE__ void run(cudaEvent_t ev, cudaStream_t stream = 0)
+        __MATX_INLINE__ void run(cudaEvent_t ev, cudaStream_t stream = 0,
+            std::source_location loc = std::source_location::current())
         {
-          MATX_NVTX_START(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API)
+          MATX_NVTX_START_SOURCE(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API, loc)
 
-          run(cudaExecutor{stream, false});
+          run(cudaExecutor{stream, false}, loc);
           MATX_CUDA_CHECK(cudaEventRecord(ev, stream));
         }
 
