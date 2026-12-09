@@ -29,6 +29,12 @@ than the vectorization width if it is beneficial. This is common with block-base
 across blocks by processing more data per block. In general, it's better to issue larger loads if possible, so as long as the ILP
 is equal to or larger than the vectorization width, the load/store width will be the largest vectorizable width.
 
+CUDA elementwise kernels for ranks one through four map the last tensor dimension to groups of elements per thread
+(EPT). A block covers ``blockDim.x * EPT`` elements along that dimension; launch dimensions account for EPT both
+when choosing the thread block shape and when counting blocks. Remaining block dimensions cover the batch axes.
+If a batch grid dimension exceeds CUDA's limit, grid-stride kernels cover the remaining batches with the same
+vectorized last-dimension mapping.
+
 CUDA tensor rows do not need to be packed contiguously with one another to vectorize. Both ``cudaExecutor`` and
 ``CUDAJITExecutor`` require a unit-stride final dimension for vector loads/stores, an aligned base pointer, and a final-dimension length
 divisible by the selected EPT. Every outer stride whose dimension has more than one element must also be divisible
