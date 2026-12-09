@@ -609,9 +609,15 @@ void CheckFinalDimensionBroadcast(const cuda::std::array<index_t, Rank> &shape,
       DefaultDescriptor<Rank>{cuda::std::array<index_t, Rank>(shape),
                               cuda::std::array<index_t, Rank>(strides)});
   const T sentinel{-123};
-  for (bool copy_only : {false, true}) {
+  for (int mode : {0, 1, 2, 3}) {
+    SCOPED_TRACE(::testing::Message() << "mode=" << mode);
+    const bool copy_only = mode == 1 || mode == 2;
     for (index_t i = 0; i < output_storage.Size(0); ++i) output_storage(i) = sentinel;
-    if (copy_only) {
+    if (mode == 2) {
+      (output = self(weights)).run(exec);
+    } else if (mode == 3) {
+      (output = input * self(self(weights))).run(exec);
+    } else if (copy_only) {
       (output = weights).run(exec);
     } else {
       (output = input * weights).run(exec);
@@ -672,4 +678,41 @@ TEST(CapabilitiesTests, JitFinalDimensionBroadcastPreservesValuesAndPadding)
       cuda::std::array<index_t, 3>{2, 3, 64}, {0, 1, 0}, 0, exec);
   CheckFinalDimensionBroadcast<float, float>(cuda::std::array<index_t, 3>{2, 3, 67}, {0, 1, 0}, 0, exec);
 #endif
+}
+
+TEST(CapabilitiesTests, LargeBroadcastElementsKeepScalarCapabilities)
+{
+  using detail::ElementsPerThread;
+  double3 data[65]{};
+  auto weights = make_tensor<double3>(data, {64}, {0});
+  auto output = make_tensor<double3>(data + 1, {64});
+  for (int cc : {9, 10}) {
+    detail::DeviceAttributes attrs{};
+    attrs.cc_major = cc;
+    for (bool jit : {false, true}) {
+      const detail::EPTQueryInput query{jit, attrs};
+      ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(weights, query),
+                  ElementsPerThread::ONE, ElementsPerThread::ONE);
+      auto copy = (output = weights);
+      ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(copy, query),
+                  ElementsPerThread::ONE, ElementsPerThread::ONE);
+    }
+  }
+}
+
+TEST(CapabilitiesTests, CudaLargeFinalDimensionBroadcastCopiesValues)
+{
+  // The source ends at the allocation boundary to catch accidental vector loads.
+  auto storage = make_tensor<double3>({1});
+  storage(0) = double3{1.0, 2.0, 3.0};
+  auto weights = make_tensor<double3>(storage.Data(), {64}, {0});
+  auto output = make_tensor<double3>({64});
+  (output = self(weights)).run(cudaExecutor{});
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (index_t i = 0; i < output.Size(0); ++i) {
+    EXPECT_EQ(output(i).x, 1.0);
+    EXPECT_EQ(output(i).y, 2.0);
+    EXPECT_EQ(output(i).z, 3.0);
+  }
 }
