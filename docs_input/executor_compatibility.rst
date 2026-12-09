@@ -233,7 +233,7 @@ existing operators do not implicitly become distributed operations.
    "logical operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes element-wise ``!``, ``&&``, ``||``, ``&``, ``|``, and ``^`` operators."
 
 Zero-stride input broadcasts
----------------------------
+----------------------------
 
 Both ``cudaExecutor`` and ``CUDAJITExecutor`` support final-dimension zero-stride tensor inputs in vectorized
 elementwise assignments. They load a scalar and broadcast it across the vector lanes. Vectorized destination
