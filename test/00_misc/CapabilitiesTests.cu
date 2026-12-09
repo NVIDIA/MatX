@@ -493,7 +493,7 @@ void CheckPitchedCudaAssignment(const cuda::std::array<index_t, Rank> &shape,
       remaining /= shape[dim];
     }
     EXPECT_EQ(output(indices), input(indices) + input(indices));
-    index_t position = output.Data() - output_storage.Data();
+    auto position = output.Data() - output_storage.Data();
     for (size_t dim = 0; dim < Rank; ++dim) position += indices[dim] * output.Stride(static_cast<uint32_t>(dim));
     written[static_cast<size_t>(position)] = true;
   }
