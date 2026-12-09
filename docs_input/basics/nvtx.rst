@@ -39,7 +39,12 @@ label and attach the call site as structured NVTX payload attributes named
 
 The stream and event overloads also capture the caller's location and forward
 it to the executor overload. Location capture uses C++20 ``std::source_location``
-and requires compiler and standard library support for that facility. NVTX-enabled
+when the header and library feature are available. Otherwise, ``.run()`` still
+works but omits the source payload and determines colors from range text alone.
+Manual range macros retain file/line payloads using ``__FILE__`` and ``__LINE__``
+on those toolchains. Define ``MATX_DISABLE_STD_SOURCE_LOCATION`` to exercise
+this NVTX fallback on a modern compiler. This fallback does not remove other
+MatX dependencies on C++20 facilities such as ``std::format``. NVTX-enabled
 builds also require ``nvtx3/nvToolsExtPayload.h``. Use a profiler with structured
 NVTX payload support to inspect the attributes (verified with Nsight Systems
 2026.3.2). The file
@@ -105,7 +110,7 @@ NVTX Examples
   * - MATX_NVTX_START("MY_MESSAGE", matx::MATX_NVTX_LOG_API )
     - NVTX range scoped to this function, named “MY_MESSAGE” with log level of API
   * - MATX_NVTX_START_SOURCE("MY_MESSAGE", matx::MATX_NVTX_LOG_API, loc)
-    - Scope-managed range with a source payload from a ``std::source_location`` variable named ``loc``
+    - Scope-managed range with a source payload from a ``matx::detail::SourceLocation`` variable named ``loc``
   * - MATX_NVTX_START_RANGE( "MY_MESSAGE" )
     - NVTX range with manual scope, named “MY_MESSAGE”, log level of User, and an auto-enumerated handle
   * - MATX_NVTX_START_RANGE( "MY_MESSAGE", matx_nvxtLogLevels::MATX_NVTX_LOG_INTERNAL )
@@ -133,8 +138,10 @@ Range colors are computed from a fixed hash of the compiler-provided source file
 path, line number, and displayed range text (or function name for empty messages).
 The same key receives the same opaque ARGB color across executions, independent
 of call order and logging level. For ``.run()`` ranges the forwarded user location
-is used; ordinary ``MATX_NVTX_START`` ranges use their macro location for color
-even when no source payload is attached. Colors use RGB channels between 64 and
+is used; when standard source-location capture is available, ordinary
+``MATX_NVTX_START`` ranges use their macro location for color even when no
+source payload is attached. Without location capture, colors depend on text
+alone. Colors use RGB channels between 64 and
 223. Distinct keys can share a color. Moving a call or changing a build's source
 path can change its color. No mutable color counter is used.
 

@@ -238,7 +238,7 @@ namespace matx
          */
         template <typename Ex>
         __MATX_INLINE__ void run (Ex &&ex,
-            [[maybe_unused]] std::source_location loc = std::source_location::current()) {
+            [[maybe_unused]] detail::SourceLocation loc = detail::SourceLocation::current()) {
           MATX_NVTX_START_SOURCE(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API, loc)
           static_assert(is_executor_t<Ex>(), "Ex must be a MatX executor type");
 
@@ -369,7 +369,7 @@ namespace matx
          * @param loc Source location of the caller, captured automatically
          */
         __MATX_INLINE__ void run(cudaStream_t stream = 0,
-            std::source_location loc = std::source_location::current())
+            detail::SourceLocation loc = detail::SourceLocation::current())
         {
           MATX_NVTX_START_SOURCE(detail::get_type_str(*static_cast<T *>(this)), matx::MATX_NVTX_LOG_API, loc)
           run(cudaExecutor{stream, false}, loc);
@@ -383,7 +383,7 @@ namespace matx
          * @param loc Source location of the caller, captured automatically
          */
         __MATX_INLINE__ void run(cudaEvent_t ev, cudaStream_t stream = 0,
-            std::source_location loc = std::source_location::current())
+            detail::SourceLocation loc = detail::SourceLocation::current())
         {
           MATX_NVTX_START_SOURCE(static_cast<T *>(this)->str(), matx::MATX_NVTX_LOG_API, loc)
 

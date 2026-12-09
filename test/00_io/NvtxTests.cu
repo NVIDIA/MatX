@@ -56,9 +56,24 @@ TEST(NvtxSourceTests, DeterministicColors)
 
 TEST(NvtxSourceTests, SourceRange)
 {
-  const auto loc = std::source_location::current();
+  [[maybe_unused]] const uint32_t expectedLine = __LINE__ + 1;
+  const auto loc = detail::SourceLocation::current();
   MATX_NVTX_START_SOURCE("Source range", matx::MATX_NVTX_LOG_API, loc)
+#if MATX_HAS_STD_SOURCE_LOCATION
   EXPECT_STREQ(loc.file_name(), __FILE__);
+  EXPECT_EQ(loc.line(), expectedLine);
+#else
+  EXPECT_STREQ(loc.file_name(), "");
+  EXPECT_EQ(loc.line(), 0u);
+#endif
+}
+
+TEST(NvtxSourceTests, MacroLocation)
+{
+  const uint32_t expectedLine = __LINE__ + 1;
+  const auto loc = MATX_DETAIL_SOURCE_LOCATION();
+  EXPECT_STREQ(loc.file_name(), __FILE__);
+  EXPECT_EQ(loc.line(), expectedLine);
 }
 
 TEST(NvtxSourceTests, RunOverloads)

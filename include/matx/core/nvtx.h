@@ -35,7 +35,15 @@
 #include <cstddef>
 #include <map>
 #include <mutex>
+#if !defined(MATX_DISABLE_STD_SOURCE_LOCATION) && __has_include(<source_location>)
 #include <source_location>
+#if defined(__cpp_lib_source_location) && __cpp_lib_source_location >= 201907L
+#define MATX_HAS_STD_SOURCE_LOCATION 1
+#endif
+#endif
+#ifndef MATX_HAS_STD_SOURCE_LOCATION
+#define MATX_HAS_STD_SOURCE_LOCATION 0
+#endif
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,6 +54,27 @@
 
 namespace matx
 {
+namespace detail {
+#if MATX_HAS_STD_SOURCE_LOCATION
+using SourceLocation = std::source_location;
+#define MATX_DETAIL_SOURCE_LOCATION() matx::detail::SourceLocation::current()
+#else
+class SourceLocation {
+public:
+  constexpr SourceLocation() noexcept = default;
+  constexpr SourceLocation(const char *file, uint32_t line) noexcept
+      : file_(file), line_(line) {}
+  static constexpr SourceLocation current() noexcept { return {}; }
+  constexpr const char *file_name() const noexcept { return file_; }
+  constexpr uint32_t line() const noexcept { return line_; }
+private:
+  const char *file_ = "";
+  uint32_t line_ = 0;
+};
+// Macros can capture their expansion site even without standard-library support.
+#define MATX_DETAIL_SOURCE_LOCATION() matx::detail::SourceLocation(__FILE__, __LINE__)
+#endif
+} // namespace detail
 
 /**
  * @brief levels of NVTX Logging. Lower level is more selective (prints less)
@@ -185,9 +214,9 @@ inline uint64_t nvtx_source_schema()
                                 )
 
                            
-  #define MATX_NVTX_RANGE_1( message ) matx::autoCreateNvtxEvent(__FUNCTION__, message );
-  #define MATX_NVTX_RANGE_2( message, nvtxLevel ) matx::autoCreateNvtxEvent(__FUNCTION__, message, nvtxLevel );
-  #define MATX_NVTX_RANGE_3( message, nvtxLevel, id) matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( __FUNCTION__, message, nvtxLevel, id, std::source_location::current() );
+  #define MATX_NVTX_RANGE_1( message ) matx::autoCreateNvtxEvent(__FUNCTION__, message, matx::MATX_NVTX_LOG_USER, MATX_DETAIL_SOURCE_LOCATION() );
+  #define MATX_NVTX_RANGE_2( message, nvtxLevel ) matx::autoCreateNvtxEvent(__FUNCTION__, message, nvtxLevel, MATX_DETAIL_SOURCE_LOCATION() );
+  #define MATX_NVTX_RANGE_3( message, nvtxLevel, id) matx::NvtxEvent MATX_UNIQUE_NAME(nvtxFlag_)( __FUNCTION__, message, nvtxLevel, id, MATX_DETAIL_SOURCE_LOCATION() );
   
   #define MATX_NVTX_RANGE_X(x,A,B,C,FUNC, ...)  FUNC 
   
@@ -333,8 +362,8 @@ class NvtxEvent
   ///
   ////////////////////////////////////////////////////////////////////////////////
   NvtxEvent( std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER, int registerId = -1,
-      const std::source_location *source = nullptr,
-      std::source_location colorSource = std::source_location::current() )
+      const detail::SourceLocation *source = nullptr,
+      detail::SourceLocation colorSource = detail::SourceLocation::current() )
   {
     userHandle_ = -1;
     persistent_ = false;
@@ -371,7 +400,7 @@ class NvtxEvent
 #ifdef MATX_NVTX_FLAGS
     detail::NvtxSourcePayload sourcePayload{};
     nvtxPayloadData_t payloadData{};
-    if (source != nullptr) {
+    if (source != nullptr && source->line() != 0 && source->file_name()[0] != '\0') {
       sourcePayload.file = nvtxDomainRegisterStringA(matxDomain, source->file_name());
       sourcePayload.line = source->line();
       NVTX_PAYLOAD_EVTATTR_SET_DATA(eventAttrib, &payloadData,
@@ -394,7 +423,7 @@ class NvtxEvent
 
   // Pass a location value from macros without taking the address of a temporary.
   NvtxEvent(std::string functionName, std::string message, matx_nvxtLogLevels level,
-      int registerId, std::source_location source)
+      int registerId, detail::SourceLocation source)
       : NvtxEvent(std::move(functionName), std::move(message), level, registerId, &source)
   {
   }
@@ -438,7 +467,7 @@ class NvtxEvent
 ///
 ////////////////////////////////////////////////////////////////////////////////
 [[maybe_unused]] static int autoCreateNvtxEvent(std::string functionName, std::string message="",  matx_nvxtLogLevels nvtxLevel = matx_nvxtLogLevels::MATX_NVTX_LOG_USER,
-    std::source_location source = std::source_location::current())
+    detail::SourceLocation source = detail::SourceLocation::current())
 {
   int newID = matx::getNVTX_Range_ID();
   
