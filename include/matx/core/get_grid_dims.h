@@ -115,7 +115,9 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
 
     // launch as many blocks as necessary
     const index_t elements_per_block_x = ept * threads.x;
-    blocks.x = static_cast<int>((sizes[2] + elements_per_block_x - 1) / elements_per_block_x);
+    // Divide before rounding up so sizes near index_t's maximum cannot overflow.
+    blocks.x = static_cast<unsigned int>(sizes[2] / elements_per_block_x +
+                                         (sizes[2] % elements_per_block_x != 0));
     blocks.y = static_cast<int>((sizes[1] + threads.y - 1) / threads.y);
     blocks.z = static_cast<int>((sizes[0] + threads.z - 1) / threads.z);
     
@@ -150,7 +152,9 @@ inline bool get_grid_dims(dim3 &blocks, dim3 &threads, const cuda::std::array<in
     
     // launch as many blocks as necessary
     const index_t elements_per_block_x = ept * threads.x;
-    blocks.x = static_cast<int>((sizes[3] + elements_per_block_x - 1) / elements_per_block_x);
+    // Divide before rounding up so sizes near index_t's maximum cannot overflow.
+    blocks.x = static_cast<unsigned int>(sizes[3] / elements_per_block_x +
+                                         (sizes[3] % elements_per_block_x != 0));
     blocks.y = static_cast<int>((sizes[1] * sizes[2] + threads.y - 1) / threads.y);
     blocks.z = static_cast<int>((sizes[0] + threads.z - 1) / threads.z);
     
