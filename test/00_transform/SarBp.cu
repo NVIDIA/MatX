@@ -38,6 +38,7 @@
 #include "prerun_tester.h"
 #include <cuda/std/complex>
 #include <cuda/std/numbers>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -1013,8 +1014,13 @@ __global__ void SarBpPhaseSynthTestKernel(const SarBpPhaseSynthSample *samples, 
 {
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i < count) {
-    const uint32_t ref_ticks = SarBpRefPhaseTicks(c, samples[i].J, bin_offset);
-    out[i] = SarBpSynthesizePhase(c, ref_ticks, samples[i].n, samples[i].w);
+    // Form the inputs as the TaylorFast kernel does: the reference ticks with
+    // the kernel's offsets, and n from SarBpMagicFloor, which carries the
+    // matching SarBpFloorMagicBits.
+    const uint32_t ref_ticks = SarBpTaylorFastBiasedRefTicks(c, samples[i].J, bin_offset);
+    float n_floor;
+    const int32_t n_biased = SarBpMagicFloor(static_cast<float>(samples[i].n), n_floor);
+    out[i] = SarBpSynthesizePhase(c, ref_ticks, n_biased, samples[i].w);
   }
 }
 
@@ -1155,6 +1161,57 @@ TEST(SarBpPhaseSynthesis, MatchesDoubleReference)
   // A whole number of revolutions plus a quarter per bin makes Q*n exercise
   // the integer wraparound with no fractional-tick rounding.
   EXPECT_LT(SarBpPhaseSynthMaxError(samples, 23.25, bin_offset), 1.0e-4);
+  MATX_EXIT_HANDLER();
+}
+
+namespace {
+
+// Bit pattern of 2^22. Every float with |x| < 2^22 has the bits i or
+// i | 0x80000000 for some i below it.
+constexpr uint32_t SarBpMagicFloorLimitBits = 0x4A800000u;
+
+// Checks SarBpMagicFloor against floorf and __float2int_rd for every float x
+// with |x| < 2^22, counting the mismatches and keeping the smallest
+// mismatching bit pattern. The float results compare with ==, so the magic
+// floor's +0 for x = -0 matches floorf's -0.
+__global__ void SarBpMagicFloorExhaustiveKernel(unsigned long long *mismatches, uint32_t *first_mismatch)
+{
+  const uint32_t stride = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < SarBpMagicFloorLimitBits; i += stride) {
+    for (int neg = 0; neg < 2; ++neg) {
+      const uint32_t bits = neg ? (i | 0x80000000u) : i;
+      const float x = __uint_as_float(bits);
+      float x_floor;
+      const int32_t n = SarBpMagicFloor(x, x_floor) - SarBpFloorMagicBits;
+      if (n != __float2int_rd(x) || x_floor != floorf(x)) {
+        atomicAdd(mismatches, 1ull);
+        atomicMin(first_mismatch, bits);
+      }
+    }
+  }
+}
+
+} // namespace
+
+// TaylorFast floors each local bin location with SarBpMagicFloor, which must
+// match floor() for every float x with |x| < 2^22 (about 2.5 billion values,
+// including both zeros and the denormals).
+TEST(SarBpMagicFloor, MatchesFloorBelow2To22)
+{
+  MATX_ENTER_HANDLER();
+  auto mismatches = make_tensor<unsigned long long>({1});
+  auto first_mismatch = make_tensor<uint32_t>({1});
+  unsigned long long h_mismatches = 0;
+  uint32_t h_first_mismatch = std::numeric_limits<uint32_t>::max();
+  MATX_CUDA_CHECK(cudaMemcpy(mismatches.Data(), &h_mismatches, sizeof(h_mismatches), cudaMemcpyHostToDevice));
+  MATX_CUDA_CHECK(cudaMemcpy(first_mismatch.Data(), &h_first_mismatch, sizeof(h_first_mismatch), cudaMemcpyHostToDevice));
+  SarBpMagicFloorExhaustiveKernel<<<4096, 256>>>(mismatches.Data(), first_mismatch.Data());
+  MATX_CUDA_CHECK(cudaGetLastError());
+  MATX_CUDA_CHECK(cudaDeviceSynchronize());
+  MATX_CUDA_CHECK(cudaMemcpy(&h_mismatches, mismatches.Data(), sizeof(h_mismatches), cudaMemcpyDeviceToHost));
+  MATX_CUDA_CHECK(cudaMemcpy(&h_first_mismatch, first_mismatch.Data(), sizeof(h_first_mismatch), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(h_mismatches, 0ull) << "first mismatch at x = " << std::bit_cast<float>(h_first_mismatch)
+                                << " (bits 0x" << std::hex << h_first_mismatch << ")";
   MATX_EXIT_HANDLER();
 }
 

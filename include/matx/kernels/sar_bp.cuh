@@ -34,6 +34,7 @@
 
 #include <complex>
 #include <cuda.h>
+#include <cuda/std/bit>
 #include <cuda/std/numbers>
 #include <iomanip>
 #include <memory>
@@ -382,21 +383,90 @@ __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ uint32_t SarBpRefPhaseTicks(
     return t - ((static_cast<int32_t>(k) < 0) ? q_lo : 0u);
 }
 
+// TaylorFast floors the local bin location x with a magic-number addition
+// rather than a float-to-integer conversion, which would share the XU pipe
+// with the phase's sine and cosine. For |x| < 2^22,
+// t = __fadd_rd(x, SarBpFloorMagic) is exactly SarBpFloorMagic + floor(x): the
+// sum lies in [2^23, 2^24), where floats are the consecutive integers, and the
+// addition rounds toward -inf. There, t's bit pattern is also linear in its
+// value, so floor(x) = bits(t) - SarBpFloorMagicBits. The kernel keeps bits(t)
+// as the local bin offset and folds -SarBpFloorMagicBits into the per-pulse
+// reference bin and reference phase ticks (see SarBpTaylorFastBiasedRefTicks).
+inline constexpr float SarBpFloorMagic = 0x1.8p23f;
+inline constexpr int32_t SarBpFloorMagicBits = 0x4B400000;
+static_assert(cuda::std::bit_cast<int32_t>(SarBpFloorMagic) == SarBpFloorMagicBits,
+              "SarBpFloorMagicBits must be the bit pattern of SarBpFloorMagic");
+
+// Returns floor(x) + SarBpFloorMagicBits and sets x_floor to floor(x), for
+// |x| < 2^22 (see SarBpFloorMagic).
+__device__ __forceinline__ int32_t SarBpMagicFloor(float x, float &x_floor)
+{
+    const float t = __fadd_rd(x, SarBpFloorMagic);
+    x_floor = __fsub_rn(t, SarBpFloorMagic);
+    return __float_as_int(t);
+}
+
+// Bias added to the per-pulse reference phase ticks so that the truncation of
+// the tick count to 23 bits in SarBpSynthesizePhase rounds to nearest. The
+// radian path converts all 32 bits and takes no bias.
+inline constexpr uint32_t SarBpPhaseTicksRoundBias = MATX_HAS_SINCOS2PIF ? (1u << 8) : 0u;
+
+// The per-pulse reference bin and reference phase ticks as TaylorFast stores
+// them for its inner loop, where the local bin offset comes from
+// SarBpMagicFloor and so carries SarBpFloorMagicBits. Both take the unbiased
+// integer reference bin. The reference bin is ref_bin_int_unbiased less
+// SarBpFloorMagicBits, so that adding the local offset gives
+// ref_bin_int_unbiased + n. The ticks are SarBpRefPhaseTicks less
+// Q * SarBpFloorMagicBits, so that SarBpSynthesizePhase forms
+// SarBpRefPhaseTicks + Q * n, plus SarBpPhaseTicksRoundBias.
+__MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ int32_t SarBpTaylorFastBiasedRefBin(int32_t ref_bin_int_unbiased)
+{
+    return static_cast<int32_t>(static_cast<uint32_t>(ref_bin_int_unbiased) -
+                                static_cast<uint32_t>(SarBpFloorMagicBits));
+}
+
+__MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ uint32_t SarBpTaylorFastBiasedRefTicks(
+    const SarBpTaylorFastPhaseCorrection &c, int32_t ref_bin_int_unbiased, int32_t bin_offset)
+{
+    return SarBpRefPhaseTicks(c, ref_bin_int_unbiased, bin_offset) + SarBpPhaseTicksRoundBias -
+           c.Q * static_cast<uint32_t>(SarBpFloorMagicBits);
+}
+
+#if MATX_HAS_SINCOS2PIF
+// Place the upper 23 bits of a tick count in the mantissa of a float in [1, 2),
+// forming 1 + ticks * 2^-32 revolutions to within 2^-24 revolutions (the bias
+// in the reference ticks rounds the truncation). This takes one integer
+// instruction instead of an int-to-float conversion and a scale. The whole
+// revolution does not change the sine or cosine.
+__device__ __forceinline__ float SarBpPhaseTicksToRevolutions(uint32_t ticks)
+{
+    return __uint_as_float(0x3F800000u + (ticks >> 9));
+}
+#endif
+
 // Form the phase factor for local integer offset n and weight w from the
-// per-pulse reference ticks produced by SarBpRefPhaseTicks.
+// per-pulse reference ticks. The revolution path truncates the tick count to
+// 23 bits, so its reference ticks must include SarBpPhaseTicksRoundBias for the
+// truncation to round to nearest. TaylorFast passes the ticks from
+// SarBpTaylorFastBiasedRefTicks together with n + SarBpFloorMagicBits from
+// SarBpMagicFloor, which gives SarBpRefPhaseTicks + Q * n plus that bias.
 __device__ __forceinline__ cuda::std::complex<float> SarBpSynthesizePhase(
     const SarBpTaylorFastPhaseCorrection &c, uint32_t ref_ticks, int32_t n, float w)
 {
     // The uint32 product wraps modulo one revolution for any n, including
-    // negative n via the int32 -> uint32 conversion. Reading the tick count as
-    // int32 centres it to [-1/2, 1/2) revolutions.
-    const int32_t z = static_cast<int32_t>(ref_ticks + c.Q * static_cast<uint32_t>(n));
-    // One tick is 2^-32 revolutions. In revolutions the scale is exact; in
-    // radians it is a power-of-two rescaling of float(2*pi), so the constant
-    // carries only the rounding of pi itself.
-    constexpr float units_per_tick = static_cast<float>(SarBpPhaseUnitsPerRev) * 0x1p-32f;
+    // negative n via the int32 -> uint32 conversion.
+    const uint32_t ticks = ref_ticks + c.Q * static_cast<uint32_t>(n);
     float sn, cs;
+#if MATX_HAS_SINCOS2PIF
+    SarBpFastSinCos(__fmaf_rn(c.alpha32, w, SarBpPhaseTicksToRevolutions(ticks)), &sn, &cs);
+#else
+    // Reading the tick count as int32 centres it to [-1/2, 1/2) revolutions.
+    // One tick is 2^-32 revolutions, so in radians the scale is a power-of-two
+    // rescaling of float(2*pi) and carries only the rounding of pi itself.
+    const int32_t z = static_cast<int32_t>(ticks);
+    constexpr float units_per_tick = static_cast<float>(SarBpPhaseUnitsPerRev) * 0x1p-32f;
     SarBpFastSinCos(__fmaf_rn(static_cast<float>(z), units_per_tick, c.alpha32 * w), &sn, &cs);
+#endif
     return cuda::std::complex<float>{cs, sn};
 }
 
@@ -438,6 +508,7 @@ struct SarBpTaylorFastSharedMemory<false, TaylorFastAddThirdOrder> {
     // to their uses while meeting the six-CTA register constraint.
     float4 geometry[PULSE_BLOCK_SIZE]; // ux, uy, uz, half_inv_R
     // Integer bin, fractional-bin bits, and reference phase ticks (w unused).
+    // The integer bin and ticks are stored as SarBpTaylorFastBiasedRefTicks describes.
     // The int4 keeps the reference phase on the geometry's 16-byte stride, so
     // one base address serves both arrays; a separate 4-byte-stride array had
     // its address rebuilt for every sample.
@@ -455,7 +526,8 @@ struct SarBpTaylorFastSharedMemory<true, false> {
     // LDS.128 loads. The reference phase ticks are paired with the integer
     // bin, which costs one more LDS.128 per four pulses; a separate array was
     // loaded with four scalar LDS instead.
-    int2 ref_bin_int[PULSE_BLOCK_SIZE]; // integer bin, reference phase ticks
+    // Integer bin and reference phase ticks, as SarBpTaylorFastBiasedRefTicks describes.
+    int2 ref_bin_int[PULSE_BLOCK_SIZE];
     float  ref_bin_frac[PULSE_BLOCK_SIZE];
     float  ux          [PULSE_BLOCK_SIZE];
     float  uy          [PULSE_BLOCK_SIZE];
@@ -470,7 +542,8 @@ struct SarBpTaylorFastSharedMemory<true, true> {
     // The third-order Uniform-Z path benefits from keeping each pulse's values
     // together so its additional arithmetic does not extend vector live ranges.
     float4 geometry[PULSE_BLOCK_SIZE]; // ux, uy, half_inv_R, ref_bin_frac
-    int2 ref_bin[PULSE_BLOCK_SIZE]; // integer bin, reference phase ticks
+    // Integer bin and reference phase ticks, as SarBpTaylorFastBiasedRefTicks describes.
+    int2 ref_bin[PULSE_BLOCK_SIZE];
     double ref_x;
     double ref_y;
     double ref_z;
@@ -665,8 +738,9 @@ __device__ inline SarBpBinAndWeight<float> ComputeBinWeightToPixelTaylorFast(
                                TaylorFastAddThirdOrder> &sh_mem,
     const SarBpThreadState<SarBpComputeType::TaylorFast, true> &thread_state,
     IdxT ip,
-    // Reference-relative integer bin offset n, so that the lower sample is
-    // ref_bin_int + n, and the pulse's reference phase ticks.
+    // Reference-relative integer bin offset n plus SarBpFloorMagicBits, and the
+    // pulse's reference phase ticks as SarBpTaylorFastBiasedRefTicks forms them
+    // (see SarBpSynthesizePhase).
     int32_t &bin_floor_local,
     uint32_t &ref_phase_ticks)
 {
@@ -677,7 +751,8 @@ __device__ inline SarBpBinAndWeight<float> ComputeBinWeightToPixelTaylorFast(
     // derivation. Each pulse's integer entry (ref_bin, or ref_bin_int for the
     // second-order uniform-z layout) holds the integer component of the
     // reference bin b_0 in .x and the pulse's reference phase ticks in .z for
-    // variable z or .y for uniform z.
+    // variable z or .y for uniform z, both offset as described for
+    // SarBpTaylorFastBiasedRefTicks.
     // Its fractional component remains separate to preserve the interpolation
     // weight: otherwise, b_0 can be large enough that storing it as a float
     // loses low-order bin precision. Variable z stores the fractional
@@ -730,13 +805,19 @@ __device__ inline SarBpBinAndWeight<float> ComputeBinWeightToPixelTaylorFast(
     if constexpr (TaylorFastAddThirdOrder) {
         dR = fmaf(-2.0f * half_inv_R * half_inv_R * s, q, dR_2nd);
     }
+    // Floor the local bin location with SarBpMagicFloor rather than a
+    // float-to-int conversion, which would share the XU pipe with the phase's
+    // sine/cosine (SarBpFastSinCos). The result carries SarBpFloorMagicBits,
+    // and ref_bin_int and the reference phase ticks carry the matching
+    // offsets (see SarBpTaylorFastBiasedRefTicks). The floor requires
+    // |bin_loc| < 2^22, that is, a CTA whose pixels lie within 2^22 range bins
+    // of its reference; the documentation states this TaylorFast limit. Beyond
+    // it, bin_loc no longer resolves the interpolation weight in fp32 anyway,
+    // and the floor gives the wrong bin, but the reads stay predicated on that
+    // bin, so they never leave the range profile.
     const float bin_loc = fmaf(dR, thread_state.dr_inv_f32, ref_bin_frac);
-    // Convert the floored integer back to float rather than calling floorf:
-    // the int-to-float conversion issues on the FMA pipe, while FRND would
-    // share the conversion/MUFU pipe with the phase's sine/cosine
-    // (SarBpFastSinCos).
-    bin_floor_local = __float2int_rd(bin_loc);
-    const float bin_floor = static_cast<float>(bin_floor_local);
+    float bin_floor;
+    bin_floor_local = SarBpMagicFloor(bin_loc, bin_floor);
     // Re-form the weight against the integer bin rather than taking
     // bin_loc - bin_floor, so that both roundings happen at O(1) instead of
     // inheriting ulp(bin_loc) from a value spanning the CTA's bins. The
@@ -746,7 +827,7 @@ __device__ inline SarBpBinAndWeight<float> ComputeBinWeightToPixelTaylorFast(
     // phase both tolerate.
     return SarBpBinAndWeight<float>{
         fmaf(dR, thread_state.dr_inv_f32, -bin_floor) + ref_bin_frac,
-        ref_bin_int + bin_floor_local
+        static_cast<int32_t>(static_cast<uint32_t>(ref_bin_int) + static_cast<uint32_t>(bin_floor_local))
     };
 }
 
@@ -913,7 +994,7 @@ struct SarBpTuning<1000, SarBpTunedKernel::Double>               : SarBpLaunchTu
 
 // B300 (sm_103)
 template <>
-struct SarBpTuning<1030, SarBpTunedKernel::TaylorFast>           : SarBpLaunchTuning<9, 9, 4, 4> {};
+struct SarBpTuning<1030, SarBpTunedKernel::TaylorFast>           : SarBpLaunchTuning<8, 9, 4, 4> {};
 template <>
 struct SarBpTuning<1030, SarBpTunedKernel::TaylorFastThirdOrder> : SarBpLaunchTuning<10, 9, 2, 2> {};
 template <>
@@ -922,6 +1003,10 @@ struct SarBpTuning<1030, SarBpTunedKernel::FloatFloat>           : SarBpLaunchTu
 // Jetson Thor (sm_110) uses the B300 settings.
 template <SarBpTunedKernel Kernel>
 struct SarBpTuning<1100, Kernel> : SarBpTuning<1030, Kernel> {};
+
+// RTX PRO 6000 Blackwell (sm_120)
+template <>
+struct SarBpTuning<1200, SarBpTunedKernel::TaylorFastThirdOrder> : SarBpLaunchTuning<8, 6, 2, 2> {};
 
 // Resident threads per SM that the requested CTA count may cover; ptxas ignores
 // a __launch_bounds__ minimum CTA count above the architecture's limit. sm_75
@@ -1359,14 +1444,17 @@ __global__ void SarBp(OutImageType output, const InitialImageType initial_image,
                     const strict_compute_t bin_floor = ::floor(ref_bin);
                     const strict_compute_t inv_R_d = static_cast<strict_compute_t>(1.0) / ref_range_pure;
 
-                    const int32_t ref_bin_int = static_cast<int32_t>(bin_floor);
+                    const int32_t ref_bin_int_unbiased = static_cast<int32_t>(bin_floor);
                     const float ref_bin_frac = static_cast<float>(ref_bin - bin_floor);
                     const float ux = static_cast<float>(dxa * inv_R_d);
                     const float uy = static_cast<float>(dya * inv_R_d);
                     const float half_inv_R = static_cast<float>(static_cast<strict_compute_t>(0.5) * inv_R_d);
                     // Once per pulse per CTA, amortized over the CTA's pixels.
-                    const int32_t ref_phase_ticks = static_cast<int32_t>(SarBpRefPhaseTicks(
-                        phase_correction_partial, ref_bin_int, num_range_bins / 2));
+                    // The stored integer bin and reference phase ticks carry the
+                    // offsets of SarBpMagicFloor and SarBpSynthesizePhase.
+                    const int32_t ref_bin_int = SarBpTaylorFastBiasedRefBin(ref_bin_int_unbiased);
+                    const int32_t ref_phase_ticks = static_cast<int32_t>(SarBpTaylorFastBiasedRefTicks(
+                        phase_correction_partial, ref_bin_int_unbiased, num_range_bins / 2));
                     if constexpr (PixelZIsUniform && !TaylorFastAddThirdOrder) {
                         sh_mem.ref_bin_int[ip] = int2{ref_bin_int, ref_phase_ticks};
                         sh_mem.ref_bin_frac[ip] = ref_bin_frac;

@@ -373,6 +373,14 @@ a thread block, the third-order term becomes more important. The third-order
 property uses a separate kernel instantiation, which avoids a run-time order
 dispatch inside the backprojection kernel.
 
+``TaylorFast`` also requires that, for every pulse, each pixel lie within
+:math:`2^{22}` (4,194,304) range bins of its thread block's reference pixel.
+Pixels beyond that limit are backprojected from the wrong range bins without
+an error, although the reads stay within the range profile. The limit is far
+larger than the local offsets for which the approximation is accurate: with
+0.1 m range bins, it corresponds to more than 400 km of range within one
+thread block.
+
 TaylorFast Phase Synthesis
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -419,7 +427,12 @@ and each term may be reduced modulo :math:`2\pi` independently.
   the units of the fast sine/cosine intrinsic (revolutions or radians; see
   :ref:`sar_bp_fast_sincos`), and the fractional-bin term :math:`\alpha w`
   is added in single precision, in the same units, before the sine/cosine
-  evaluation.
+  evaluation. In revolutions, the conversion rounds to the nearest
+  :math:`2^{-23}` revolution and contributes at most :math:`2^{-24}`
+  revolution (:math:`3.7 \times 10^{-7}` rad) of phase error. The addition
+  of :math:`\alpha w` contributes at most
+  :math:`2^{-24} (2 + |\alpha w| / 2\pi)` revolution, which grows with
+  :math:`|\alpha w|`.
 
 The same :math:`n` and :math:`w` select and weight the two range-profile
 samples used for linear interpolation. ``TaylorFast`` therefore reads no

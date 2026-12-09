@@ -247,8 +247,8 @@ The `double` mode is the reference, so it has no SER/correlation of its own.
 | `double` (reference) | -- | -- | -- | -- | -- | -- |
 | `mixed` | 112.1 dB | 0.99999958 | 0.99999982 | 109.8 dB | 0.99999952 | 0.99999982 |
 | `fltflt` | 111.2 dB | 0.99999958 | 0.99999982 | 108.3 dB | 0.99999958 | 0.99999982 |
-| `taylor_fast` (2nd) | 86.9 dB | 0.99999917 | 0.99999982 | 91.4 dB | 0.99999958 | 0.99999982 |
-| `taylor_fast` (3rd) | 86.9 dB | 0.99999917 | 0.99999982 | 91.4 dB | 0.99999958 | 0.99999982 |
+| `taylor_fast` (2nd) | 86.9 dB | 0.99999911 | 0.99999982 | 91.5 dB | 0.99999952 | 0.99999982 |
+| `taylor_fast` (3rd) | 86.9 dB | 0.99999911 | 0.99999982 | 91.5 dB | 0.99999952 | 0.99999982 |
 | `float` | -1.8 dB | 3.1e-5 | 0.026 | -2.2 dB | 1.7e-5 | 0.021 |
 
 The single-precision modes (`mixed`, `fltflt`, `float` and `taylor_fast`) give different results depending on the CUDA toolkit: with CUDA 13.5 or later they use the `__sincos2pif` intrinsic, which has lower phase error than the `__sincosf` intrinsic used with earlier toolkits (see https://nvidia.github.io/MatX/api/signalimage/radar/sar_bp.html#fast-sine-cosine-and-cuda-toolkit-version). For example, on Thor a CUDA 13.0 build gives about 10 dB lower `fltflt` SER (101.3 dB at 8k, 98.6 dB at 20k) and about 0.1-0.5 dB lower `taylor_fast` SER than the table. Run times can change as well: the same CUDA 13.0 build was 4-20% slower for `taylor_fast` (2nd order) and about 1.5% faster for `fltflt` on Thor.
