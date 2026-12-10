@@ -86,7 +86,7 @@ existing operators do not implicitly become distributed operations.
    "channelize_poly", "|yes|", "|yes|", "|no|", "|no|", "Polyphase channelizer; host path directly computes the per-branch FIR and DFT stages. CUDA has limitations for half-precision outputs; see :ref:`channelize_poly_func`."
    "chirp", "|yes|", "|yes|", "|yes|", "|no|", "Generator expression."
    "chol", "|yes|", "|yes|", "|yes|", "|partial|", "Host support requires the CPU solver backend. CUDAJITExecutor support uses cuSolverDx through MathDx for supported rank 2-4 square float, double, complex-float, and complex-double matrices. Experimental distributedCUDAExecutor support is limited to aligned batch sharding with fully local matrix dimensions. A solver status is supported on host and CUDA executors, not on CUDAJITExecutor or distributedCUDAExecutor."
-   "clone", "|yes|", "|yes|", "|yes|", "|no|", "View expression. JIT tensor clones with a unit-stride final dimension can use multiple elements per thread when row alignment permits, including zero-stride batch dimensions. Cloned operator expressions retain scalar-EPT restrictions."
+   "clone", "|yes|", "|yes|", "|yes|", "|no|", "View expression. CUDA and JIT tensor clones with a unit-stride final dimension can use multiple elements per thread when row alignment permits, including zero-stride batch dimensions. Cloned operator expressions retain scalar-EPT restrictions."
    "concat", "|yes|", "|yes|", "|yes|", "|no|", "View/expression composition."
    "conj", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise expression."
    "conv1d", "|yes|", "|yes|", "|no|", "|no|", "Direct convolution supports host and CUDA executors. FFT convolution can use the CPU FFT backend when enabled."
@@ -231,3 +231,11 @@ existing operators do not implicitly become distributed operations.
    "arithmetic operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes unary minus and binary ``+``, ``-``, ``*``, ``/``, and ``%`` element-wise operators."
    "comparison operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes ``==``, ``!=``, ``<``, ``<=``, ``>``, and ``>=`` element-wise operators."
    "logical operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes element-wise ``!``, ``&&``, ``||``, ``&``, ``|``, and ``^`` operators."
+
+Zero-stride input broadcasts
+----------------------------
+
+Both ``cudaExecutor`` and ``CUDAJITExecutor`` support final-dimension zero-stride tensor inputs in vectorized
+elementwise assignments. They load a scalar and broadcast it across the vector lanes. Vectorized destination
+stores still require a unit final stride and compatible alignment; assigning to a zero-final-stride tensor
+selects scalar execution and does not guarantee safe overlapping writes.

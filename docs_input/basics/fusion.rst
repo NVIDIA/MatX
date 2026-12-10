@@ -123,12 +123,12 @@ execute in one kernel for supported complex types and power-of-two FFT sizes:
       op.run(matx::cudaExecutor{});
     }
 
-Cloning a tensor across batch dimensions gives those dimensions zero stride. JIT tensor access can use multiple
+Cloning a tensor across batch dimensions gives those dimensions zero stride. CUDA and JIT tensor access can use multiple
 EPT for these views when the final dimension has unit stride, its length is divisible by EPT, and every row starts
 at a compatible alignment. Padded rows can also qualify; outer strides for dimensions with more than one element
 must be divisible by EPT. Non-unit final strides and incompatible alignment can restrict a tensor to one EPT.
-Cloning an operator expression retains its existing scalar-EPT restriction. Non-JIT tensor vectorization still
-requires a contiguous layout.
+Cloning an operator expression retains its existing scalar-EPT restriction. Full tensor contiguity is not required
+for aligned tensor rows; non-JIT CUDA vector widths remain bounded by the target device's supported load/store width.
 
 Even if the MathDx library supports a particular operation, other operators in the expression may prevent JIT compilation. For 
 example: 
