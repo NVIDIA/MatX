@@ -33,7 +33,6 @@
 
 #pragma once
 
-#include <source_location>
 #include "matx/core/iterator.h"
 #include "matx/core/type_utils.h"
 #include "matx/operators/collapse.h"
