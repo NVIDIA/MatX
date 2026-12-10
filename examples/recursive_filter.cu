@@ -31,7 +31,9 @@
 /////////////////////////////////////////////////////////////////////////////////
 
 #include "matx.h"
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cuda/std/ccomplex>
 
@@ -40,13 +42,6 @@ using namespace matx;
 int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
 {
   MATX_ENTER_HANDLER();
-  cudaDeviceProp prop;
-  cudaGetDeviceProperties(&prop, 0);
-
-  if (prop.sharedMemPerBlock < 40000) {
-    printf("Recursive filter example requires at least 40KB of shared memory to run. Exiting.");
-    return 0;
-  }
 
   uint32_t iterations = 100;
   index_t numSamples = 16384000;
@@ -107,6 +102,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
     }
   }
 
+  // Warm up: the first call builds the filter plan and moves the input to the
+  // device, so keep it out of the timing
+  (outView = filter(inView, rCoeffs, nrCoeffs)).run(exec);
+
   // Measure recursive runtime
   exec.sync();
   cudaEventRecord(start, stream);
@@ -130,12 +129,45 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
              1e9 / (time_ms / 1e3),
          static_cast<double>(batches * inView.Size(1)) / 1e9 / (time_ms / 1e3));
 
+  // Every batch has the same input, so compare each against the host solution.
+  // A NaN error would compare false and never raise max_err, so count
+  // non-finite errors separately.
+  double max_err = 0.0;
+  index_t non_finite = 0;
+  for (index_t b = 0; b < batches; b++) {
+    for (index_t i = 0; i < numSamples; i++) {
+      const double ref = static_cast<double>(solView(i));
+      const double err = std::abs(static_cast<double>(outView(b, i)) - ref) / std::max(1.0, std::abs(ref));
+      if (!std::isfinite(err)) {
+        non_finite++;
+      }
+      else {
+        max_err = std::max(max_err, err);
+      }
+    }
+  }
+  printf("Maximum relative error vs host solution: %.3g\n", max_err);
+  if (non_finite > 0) {
+    printf("Non-finite outputs: %lld\n", static_cast<long long>(non_finite));
+  }
+  const bool passed = non_finite == 0 && max_err < 1e-4;
+  if (!passed) {
+    printf("FAILED: filter() output does not match the host solution\n");
+  }
+
+  matxPrintMemoryStatistics();
+
+  // Free the cached filter plan and stream workspaces. This is optional:
+  // ClearCaches() does not use the streams, and it also runs at program exit.
+  ClearCaches();
+
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
   cudaStreamDestroy(stream);
 
-  matxPrintMemoryStatistics();
-
   MATX_CUDA_CHECK_LAST_ERROR();
+  if (!passed) {
+    return 1;
+  }
   MATX_EXIT_HANDLER();
 }

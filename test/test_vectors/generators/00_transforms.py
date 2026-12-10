@@ -35,6 +35,64 @@ class conv_operators:
         self.res['corr_swap'] = np.correlate(self.b, self.a, 'full')
         return self.res
 
+class lfilter_operators:
+    """Reference outputs from scipy.signal.lfilter for MatX's filter().
+
+    size is [batches, length, coeff_set]. The coefficients are returned in
+    SciPy's (b, a) convention, without normalizing by a[0], so the test also
+    checks the conversion h_nonrec = b / a[0], h_rec = -a[1:] / a[0].
+    """
+
+    @staticmethod
+    def _coeffs(coeff_set: int):
+        if coeff_set == 0:
+            # 2nd-order Butterworth low-pass: 2 recursive, 3 non-recursive taps
+            return signal.butter(2, 0.1)
+        if coeff_set == 1:
+            # 3rd-order Chebyshev type I: 3 recursive, 4 non-recursive taps
+            return signal.cheby1(3, 1, 0.2)
+        if coeff_set == 2:
+            # 4th-order all-pole Butterworth with unity DC gain: 4 recursive,
+            # 1 non-recursive tap. Its poles are close to 1.
+            _, a = signal.butter(4, 0.05)
+            return np.array([np.sum(a)]), a
+        if coeff_set == 3:
+            # DC blocker with a pole at 0.999 and a[0] != 1
+            return np.array([2.0, -2.0]), np.array([2.0, -1.998])
+        if coeff_set == 4:
+            # Complex coefficients with a complex pole
+            return (np.array([1.0 - 0.5j, 0.25j]),
+                    np.array([1.0, -0.95 * np.exp(0.3j)]))
+        raise ValueError(f'unknown lfilter coefficient set {coeff_set}')
+
+    def __init__(self, dtype: str, size: List[int]):
+        np.random.seed(1234)
+        batches, length, coeff_set = (int(s) for s in size)
+        b, a = self._coeffs(coeff_set)
+        self.dtype = np.dtype(dtype)
+        self.res = {
+            'x': matx_common.randn_ndarray((batches, length), self.dtype),
+            'b': b,
+            'a': a
+        }
+
+    def run(self) -> Dict[str, np.ndarray]:
+        b = self.res['b'] / self.res['a'][0]
+        a = self.res['a'] / self.res['a'][0]
+        # filter() runs single-precision data with single-precision
+        # coefficients. Round the normalized coefficients the same way, so
+        # the reference differs only by the filtering arithmetic.
+        if self.dtype in (np.float32, np.complex64):
+            b = b.astype(np.complex64 if np.iscomplexobj(b) else np.float32)
+            a = a.astype(np.complex64 if np.iscomplexobj(a) else np.float32)
+        ref_dtype = np.complex128 if np.iscomplexobj(self.res['x']) else np.float64
+        x = self.res['x'].astype(ref_dtype)
+        self.res['y'] = signal.lfilter(b.astype(np.result_type(b, np.float64)),
+                                       a.astype(np.result_type(a, np.float64)),
+                                       x, axis=-1)
+        return self.res
+
+
 class conv2d_operators:
     def __init__(self, dtype: str, size: List[int]):
         np.random.seed(1234)

@@ -115,7 +115,7 @@ existing operators do not implicitly become distributed operations.
    "fftshift1D", "|yes|", "|yes|", "|yes|", "|no|", "View/reindex expression."
    "fftshift2D", "|yes|", "|yes|", "|yes|", "|no|", "View/reindex expression."
    "fill", "|yes|", "|yes|", "|yes|", "|no|", "Generator expression."
-   "filter", "|no|", "|yes|", "|no|", "|no|", "CUDA-only filter transform."
+   "filter", "|no|", "|yes|", "|no|", "|no|", "CUDA-only IIR/FIR filter transform. With recursive coefficients, supports up to 4 recursive and 4 non-recursive coefficients on real or complex float/double inputs of rank 1-4. Without recursive coefficients, it is direct conv1d in SAME mode with at most 1024 coefficients. Single precision can be inaccurate for poles near the unit circle; see :ref:`filter_func`."
    "find", "|yes|", "|yes|", "|no|", "|no|", "Search/compaction transform."
    "find_idx", "|yes|", "|yes|", "|no|", "|no|", "Search/compaction transform."
    "find_peaks", "|yes|", "|yes|", "|no|", "|no|", "Search transform."

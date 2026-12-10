@@ -33,282 +33,401 @@
 #pragma once
 
 #include <any>
+#include <cstring>
+#include <string_view>
+#include <typeindex>
+#include <typeinfo>
+#include <utility>
 #include <cuda/std/array>
 #include <cstdio>
 #include <stdint.h>
 #include <type_traits>
+#include <vector>
 
 #include "matx/core/error.h"
 #include "matx/core/nvtx.h"
 #include "matx/core/tensor.h"
 #include "matx/transforms/conv.h"
+#include "matx/operators/conv.h"
 #include "matx/kernels/filter.cuh"
 
 namespace matx {
 namespace detail {
-template <size_t num_recursive, size_t num_non_recursive,
-          typename OutType, typename InType, typename FilterType>
+
+/**
+ * Whether a MATX_ASYNC_DEVICE_MEMORY allocation on stream is stream ordered,
+ * following the same rule as matxAlloc. On a device without memory pools,
+ * matxAlloc falls back to cudaMalloc, which runs immediately even while the
+ * stream is being captured, so such an allocation cannot be owned by a graph.
+ */
+inline bool AsyncAllocIsStreamOrdered(cudaStream_t stream)
+{
+  return AllDevicesSupportMemoryPools() ||
+         GetDeviceAttributes(GetStreamDevice(stream)).memory_pools_supported;
+}
+
+// Query for whether asynchronous allocations on a stream are stream ordered.
+// Tests pass their own to the plan's ExecInternal() to emulate a device without
+// memory pools.
+using StreamOrderedAllocQuery = bool (*)(cudaStream_t);
+
+/**
+ * Signal length and number of signals for a filter operand. The last dimension
+ * is filtered and all leading dimensions are batches.
+ */
+template <typename Op>
+std::pair<index_t, index_t> FilterSignalShape(const Op &op)
+{
+  constexpr int RANK = Op::Rank();
+  index_t batches = 1;
+  for (int d = 0; d < RANK - 1; d++) {
+    batches *= op.Size(d);
+  }
+  return {op.Size(RANK - 1), batches};
+}
+
+template <typename T>
+inline constexpr bool is_filter_value_v =
+    std::is_same_v<T, float> || std::is_same_v<T, double> ||
+    std::is_same_v<T, cuda::std::complex<float>> ||
+    std::is_same_v<T, cuda::std::complex<double>>;
+
+template <typename T>
+struct filter_scalar {
+  using type = T;
+};
+
+template <typename T>
+struct filter_scalar<cuda::std::complex<T>> {
+  using type = T;
+};
+
+template <typename T>
+using filter_scalar_t = typename filter_scalar<T>::type;
+
+/**
+ * Filter plan. It holds only what depends on the coefficients (the
+ * non-recursive taps and the recursive correction factors), so one plan serves
+ * any signal shape, rank and tensor type. Look-back state for the recursive
+ * kernel is per launch and lives in the executor stream's workspace.
+ */
+template <size_t num_recursive, size_t num_non_recursive, typename FilterType>
 class matxFilter_t {
-  static constexpr int RANK = OutType::Rank();
-  using filter_tensor = matx::tensor_t<FilterType, 1>;
+  // FIR-only filters go straight to conv1d, which accepts other types
+  static_assert(num_recursive == 0 || is_filter_value_v<FilterType>,
+                "filter() recursive coefficients must be float, double, "
+                "cuda::std::complex<float> or cuda::std::complex<double>");
+  static_assert(num_non_recursive >= 1,
+                "filter() needs at least one non-recursive coefficient");
+  static_assert(num_recursive <= detail_filter::MAX_RECURSIVE_COEFFS,
+                "filter() supports at most 4 recursive coefficients");
+  static_assert(num_recursive == 0 || num_non_recursive <= detail_filter::MAX_NON_RECURSIVE_COEFFS,
+                "filter() supports at most 4 non-recursive coefficients when there are "
+                "recursive coefficients");
+  // Without recursive coefficients filter() is direct conv1d in SAME mode,
+  // which supports at most CONV1D_MAX_MIN_DIMENSION_DIRECT taps
+  static_assert(num_recursive > 0 ||
+                    num_non_recursive <= static_cast<size_t>(CONV1D_MAX_MIN_DIMENSION_DIRECT),
+                "filter() without recursive coefficients supports at most 1024 non-recursive "
+                "coefficients. For longer FIR filters use "
+                "conv1d(x, taps, MATX_C_MODE_SAME, MATX_C_METHOD_FFT)");
+
+  // Layout of the coefficient tables
+  static constexpr size_t NREC_OFFSET = 0;
+  static constexpr size_t CORR_OFFSET = num_non_recursive;
+  static constexpr size_t TRANS_OFFSET = CORR_OFFSET + num_recursive * detail_filter::CORR_COLS;
+  static constexpr size_t TABLE_ELEMS = TRANS_OFFSET + num_recursive * num_recursive;
 
 public:
-  matxFilter_t(OutType &o, const InType &i,
-               const filter_tensor &h_rec,
-               const filter_tensor &h_nonrec)
-      : h_nonr_copy(h_nonrec)
+  /**
+   * Build a plan for one set of coefficients. The coefficient tables are
+   * computed on the host and copied to the current device on a private
+   * stream. The constructor waits only for that copy, not for work on the
+   * caller's streams, and the plan can then be used on any stream.
+   *
+   * The plan can be built while a stream is being captured into a CUDA graph,
+   * including from inside a larger expression, whose PreRun() cannot report an
+   * error. The tables belong to the plan cache, not to the graph, so the
+   * allocation and copy are kept out of the capture: this thread switches to
+   * relaxed capture mode for them, which allows cudaMalloc and waiting on the
+   * private stream, and then restores its mode. Neither touches a stream that
+   * is being captured.
+   */
+  matxFilter_t(const cuda::std::array<FilterType, num_recursive> &h_rec,
+               const cuda::std::array<FilterType, num_non_recursive> &h_nonrec)
   {
     MATX_NVTX_START("", matx::MATX_NVTX_LOG_INTERNAL)
 
-    // o may be unused. We use the (void) idiom rather than [[maybe_unused]] due to
-    // https://gcc.gnu.org/bugzilla/show_bug.cgi?id=81429
-    (void) o;
-
-    if constexpr (RANK == 1) {
-      MATX_ASSERT(o.Size(0) == i.Size(0), matxInvalidSize);
-
-      sig_len = i.Size(0);
-      batches = 1;
+    std::vector<FilterType> h_tables(TABLE_ELEMS);
+    for (size_t k = 0; k < num_non_recursive; k++) {
+      h_tables[NREC_OFFSET + k] = h_nonrec[k];
     }
-    else if constexpr (RANK == 2) {
-      MATX_ASSERT(o.Size(0) == i.Size(0), matxInvalidSize);
-      MATX_ASSERT(o.Size(1) == i.Size(1), matxInvalidSize);
+    ComputeCorrectionFactors(h_rec, h_tables);
 
-      sig_len = i.Size(1);
-      batches = i.Size(0);
+    struct RelaxedCaptureMode {
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      RelaxedCaptureMode() { MATX_CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode)); }
+      ~RelaxedCaptureMode() { cudaThreadExchangeStreamCaptureMode(&mode); }
+    } relaxed;
+
+    const size_t table_bytes = sizeof(FilterType) * TABLE_ELEMS;
+    matxAlloc(reinterpret_cast<void **>(&d_tables_), table_bytes, MATX_DEVICE_MEMORY);
+
+    // Not the legacy default stream: a copy there would synchronize with any
+    // blocking stream, which is an error if that stream is being captured
+    cudaStream_t copy_stream = nullptr;
+    cudaError_t err = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
+    if (err == cudaSuccess) {
+      err = cudaMemcpyAsync(d_tables_, h_tables.data(), table_bytes, cudaMemcpyHostToDevice,
+                            copy_stream);
+      if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(copy_stream);
+      }
+      cudaStreamDestroy(copy_stream);
     }
-    else if constexpr (RANK == 3) {
-      MATX_ASSERT(o.Size(0) == i.Size(0), matxInvalidSize);
-      MATX_ASSERT(o.Size(1) == i.Size(1), matxInvalidSize);
-      MATX_ASSERT(o.Size(2) == i.Size(2), matxInvalidSize);
-
-      sig_len = i.Size(2);
-      batches = i.Size(0) * i.Size(1);
+    if (err != cudaSuccess) {
+      matxFree(d_tables_);
+      d_tables_ = nullptr;
+      MATX_CUDA_CHECK(err);
     }
-    else {
-      MATX_ASSERT(o.Size(0) == i.Size(0), matxInvalidSize);
-      MATX_ASSERT(o.Size(1) == i.Size(1), matxInvalidSize);
-      MATX_ASSERT(o.Size(2) == i.Size(2), matxInvalidSize);
-      MATX_ASSERT(o.Size(3) == i.Size(3), matxInvalidSize);
-
-      sig_len = i.Size(3);
-      batches = i.Size(0) * i.Size(1) * i.Size(2);
-      static_assert(RANK == 4);
-    }
-
-    num_chunks = (sig_len + RECURSIVE_CHUNK_SIZE - 1) / RECURSIVE_CHUNK_SIZE;
-
-    Alloc(h_nonrec, h_rec);
   }
 
-  int Alloc(const filter_tensor &h_nonrec,
-            const filter_tensor &h_rec)
-  {
-    MATX_ASSERT(h_rec.Size(0) == num_recursive, matxInvalidSize);
-    MATX_ASSERT(h_nonrec.Size(0) == num_non_recursive, matxInvalidSize);
-
-    matxAlloc((void **)&d_nrec, num_non_recursive * sizeof(*d_nrec),
-              MATX_DEVICE_MEMORY);
-    MATX_CUDA_CHECK(cudaMemcpyAsync(d_nrec, h_nonrec.Data(),
-                                    num_non_recursive * sizeof(FilterType),
-                                    cudaMemcpyHostToDevice, 0));
-
-    // If we have at least one recursive coefficient,
-    // we need to allocate the memory for those
-    if (num_recursive > 0) {
-      matxAlloc((void **)&d_corr,
-                sizeof(FilterType) * num_recursive * CORR_COLS,
-                MATX_DEVICE_MEMORY);
-      matxAlloc((void **)&d_status,
-                sizeof(int) * num_chunks * batches);
-      matxAlloc((void **)&d_full_carries,
-                sizeof(*d_full_carries) * num_recursive *
-                    num_chunks * batches,
-                MATX_DEVICE_MEMORY);
-      matxAlloc((void **)&d_part_carries,
-                sizeof(*d_part_carries) * num_recursive *
-                    num_chunks * batches,
-                MATX_DEVICE_MEMORY);
-      matxAlloc((void **)&d_last_carries,
-                sizeof(*d_last_carries) * num_recursive, MATX_DEVICE_MEMORY);
-    }
-
-    ComputeCorrectionFactors(h_rec.Data());
-
-    ClearState();
-
-    return 0;
-  }
+  matxFilter_t(const matxFilter_t &) = delete;
+  matxFilter_t &operator=(const matxFilter_t &) = delete;
 
   ~matxFilter_t()
   {
-    FreeGpuMem(d_nrec);
-    FreeGpuMem(d_corr);
-    FreeGpuMem((void *)d_status);
-    FreeGpuMem(d_full_carries);
-    FreeGpuMem(d_part_carries);
-    FreeGpuMem(d_last_carries);
-  }
-
-  void FreeGpuMem(void *ptr)
-  {
-    if (ptr != nullptr) {
-      matxFree(ptr);
+    // The free waits for outstanding work that may still read the tables
+    if (d_tables_ != nullptr) {
+      matxFree(d_tables_);
     }
   }
 
+  template <typename OutType, typename InType>
   void Exec(OutType &o, const InType &i, const cudaExecutor &exec)
+  {
+    ExecInternal(o, i, exec, &AsyncAllocIsStreamOrdered);
+  }
+
+  // Exec() with the memory pool query injected, so tests can exercise the
+  // rejection for devices without memory pools on devices that have them.
+  template <typename OutType, typename InType>
+  void ExecInternal(OutType &o, const InType &i, const cudaExecutor &exec,
+                    [[maybe_unused]] StreamOrderedAllocQuery alloc_is_stream_ordered)
   {
 #ifndef __CUDACC__
     MATX_THROW(matxNotSupported, "convolution not supported on host");
 #else
     MATX_NVTX_START("", matx::MATX_NVTX_LOG_INTERNAL)
 
-    if (num_recursive > 0) {
-      auto grid =
-          dim3(static_cast<int>(
-                   (sig_len +
-                    (BLOCK_SIZE_RECURSIVE * RECURSIVE_VALS_PER_THREAD - 1)) /
-                   BLOCK_SIZE_RECURSIVE / RECURSIVE_VALS_PER_THREAD),
-               static_cast<int>(batches));
-      // Fix this to support different R/N types later
-      RecursiveFilter<num_recursive, num_non_recursive,
-                      OutType, InType, FilterType>
-          <<<grid, BLOCK_SIZE_RECURSIVE, 0, exec.getStream()>>>(
-              o, i, d_nrec, d_corr, d_full_carries, d_part_carries, sig_len,
-              d_status, d_last_carries);
+    static_assert(OutType::Rank() == InType::Rank(),
+                  "filter() input and output must have the same rank");
+    static_assert(InType::Rank() >= 1, "filter() needs an input of rank 1 or more");
+    // Always checked: the kernel sizes its work from the input and writes the
+    // output, so a smaller output would be written out of bounds
+    for (int d = 0; d < InType::Rank(); d++) {
+      if (o.Size(d) != i.Size(d)) {
+        MATX_THROW(matxInvalidSize, "filter() output shape must match the input shape");
+      }
+    }
+
+    const cudaStream_t stream = exec.getStream();
+
+    if constexpr (num_recursive > 0) {
+      using value_t = typename InType::value_type;
+      static_assert(is_filter_value_v<value_t>,
+                    "filter() input must be float, double, cuda::std::complex<float> or "
+                    "cuda::std::complex<double>");
+      static_assert(!is_complex_v<FilterType> || is_complex_v<value_t>,
+                    "filter() with complex coefficients needs a complex input");
+      static_assert(!is_complex_v<value_t> ||
+                        std::is_same_v<filter_scalar_t<value_t>, filter_scalar_t<FilterType>>,
+                    "filter() with a complex input needs coefficients of the same precision");
+
+      const auto [sig_len, batches] = FilterSignalShape(i);
+      if (sig_len == 0 || batches == 0) {
+        return;
+      }
+
+      const index_t num_chunks = (sig_len + detail_filter::RECURSIVE_CHUNK_SIZE - 1) / detail_filter::RECURSIVE_CHUNK_SIZE;
+      if (num_chunks > static_cast<index_t>(cuda::std::numeric_limits<int>::max())) {
+        MATX_THROW(matxInvalidSize, "filter() signal is too long");
+      }
+
+      // The grid's y dimension is the batch, so very large batch counts are
+      // split across several launches.
+      const index_t launch_batches = cuda::std::min(batches, detail_filter::MAX_BATCHES_PER_LAUNCH);
+
+      // The look-back state (chunk status flags, per-batch chunk counters and
+      // carries) belongs to a single launch. Outside graph capture it lives in
+      // the stream's shared workspace, which work on the same stream uses in
+      // order and other streams do not share. The flags and counters are
+      // cleared before every launch so a reused plan never sees a previous
+      // run's state.
+      const size_t num_status = static_cast<size_t>(num_chunks * launch_batches);
+      const auto align = [](size_t bytes) { return (bytes + 255) & ~static_cast<size_t>(255); };
+      const size_t flag_bytes = align(sizeof(int) * (num_status + static_cast<size_t>(launch_batches)));
+      const size_t carry_bytes = align(sizeof(value_t) * num_recursive * num_status);
+      const size_t scratch_bytes = flag_bytes + 2 * carry_bytes;
+
+      // Under CUDA graph capture the shared workspace cannot be used: the
+      // graph would keep its pointer, and a later call on the stream that
+      // needs a bigger workspace frees it, while graphs captured from the
+      // same stream could also run concurrently on other streams. Instead
+      // the state is allocated and freed in stream order, which capture
+      // records in the graph, so each graph owns its own.
+      cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+      MATX_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+      const bool captured = capture != cudaStreamCaptureStatusNone;
+      // Under relaxed capture, a cudaMalloc fallback and the free below would
+      // both run during capture, leaving the graph with a freed pointer.
+      // Checked before allocating, so the capture is left intact.
+      if (captured && !alloc_is_stream_ordered(stream)) {
+        MATX_THROW(matxInvalidParameter,
+                   "filter() with recursive coefficients cannot be captured into a CUDA graph on "
+                   "a device without CUDA memory pool support");
+      }
+
+      void *scratch = nullptr;
+      if (captured) {
+        matxAlloc(&scratch, scratch_bytes, MATX_ASYNC_DEVICE_MEMORY, stream);
+      }
+      else {
+        scratch = GetCache().GetStreamAlloc(stream, scratch_bytes);
+      }
+      // Frees the graph-owned state after the launches, or on an error. Outside
+      // capture the pointer is null and the shared workspace is left alone.
+      auto free_scratch = [stream](void *p) { matxFree(p, stream); };
+      std::unique_ptr<void, decltype(free_scratch)> scratch_owner(captured ? scratch : nullptr, free_scratch);
+
+      auto *d_status = static_cast<int *>(scratch);
+      auto *d_chunk_counter = reinterpret_cast<unsigned int *>(d_status + num_status);
+      auto *d_full_carries = reinterpret_cast<value_t *>(static_cast<char *>(scratch) + flag_bytes);
+      auto *d_part_carries = reinterpret_cast<value_t *>(static_cast<char *>(scratch) + flag_bytes + carry_bytes);
+
+      auto kernel = detail_filter::RecursiveFilter<num_recursive, num_non_recursive, OutType, InType, FilterType>;
+      // The correction table moves to global memory when it would not fit, so
+      // the kernel never needs more than the default shared memory per block.
+      constexpr size_t smem_bytes =
+          detail_filter::FilterSharedBytes<value_t, FilterType, num_recursive, num_non_recursive>();
+      static_assert(smem_bytes <= detail_filter::FILTER_SMEM_LIMIT, "filter() shared memory exceeds the default limit");
+
+      // Advance by the batches actually processed so the counter never steps
+      // past batches, which could overflow a 32-bit index_t
+      for (index_t first = 0; first < batches;) {
+        const index_t count = cuda::std::min(launch_batches, batches - first);
+        MATX_CUDA_CHECK(cudaMemsetAsync(scratch, 0, flag_bytes, stream));
+        const dim3 grid(static_cast<unsigned int>(num_chunks), static_cast<unsigned int>(count));
+        kernel<<<grid, detail_filter::BLOCK_SIZE_RECURSIVE, smem_bytes, stream>>>(
+            o, i, d_tables_ + NREC_OFFSET, d_tables_ + CORR_OFFSET, d_full_carries,
+            d_part_carries, sig_len, first, d_status, d_chunk_counter,
+            d_tables_ + TRANS_OFFSET);
+        first += count;
+      }
     }
     else {
       // Just call the convolution kernel directly if they
       // don't require recursive coefficients. Default to SAME. Do we want to
       // use SAME here or give them an option? IIR doesn't have the same concept
-      conv1d_impl(o, i, h_nonr_copy, matxConvCorrMode_t::MATX_C_MODE_SAME, matxConvCorrMethod_t::MATX_C_METHOD_DIRECT, exec);
+      //
+      // SAME mode produces max(signal length, taps) samples, but the output
+      // matches the input, so the signal must be at least as long as the taps.
+      const auto [sig_len, batches] = FilterSignalShape(i);
+      if (sig_len == 0 || batches == 0) {
+        return;
+      }
+      if (sig_len < static_cast<index_t>(num_non_recursive)) {
+        MATX_THROW(matxInvalidSize,
+                   "filter() without recursive coefficients needs a signal at least as long as "
+                   "h_nonrec");
+      }
+      auto taps = make_tensor<FilterType>(d_tables_ + NREC_OFFSET,
+                                          {static_cast<index_t>(num_non_recursive)});
+      conv1d_impl(o, i, taps, matxConvCorrMode_t::MATX_C_MODE_SAME,
+                  matxConvCorrMethod_t::MATX_C_METHOD_DIRECT, exec);
     }
 #endif
   }
 
 private:
-  void ClearState()
-  {
-    MATX_NVTX_START("", matx::MATX_NVTX_LOG_INTERNAL)
-
-    if (num_recursive > 0) {
-      MATX_CUDA_CHECK(cudaMemset(
-          (void *)d_status, 0,
-          sizeof(int) * num_chunks * batches));
-      MATX_CUDA_CHECK(cudaMemset(d_full_carries, 0,
-                                 sizeof(*d_full_carries) * num_recursive *
-                                     num_chunks * batches));
-      MATX_CUDA_CHECK(cudaMemset(d_part_carries, 0,
-                                 sizeof(*d_part_carries) * num_recursive *
-                                     num_chunks * batches));
-    }
-  }
-
-  void ComputeCorrectionFactors(const FilterType *coeffs)
+  void ComputeCorrectionFactors(const cuda::std::array<FilterType, num_recursive> &coeffs,
+                                std::vector<FilterType> &h_tables)
   {
     MATX_NVTX_START("", matx::MATX_NVTX_LOG_API)
-    FilterType *out = reinterpret_cast<FilterType *>(
-        malloc(sizeof(FilterType) * num_recursive * CORR_COLS));
-    FilterType *last = reinterpret_cast<FilterType *>(
-        malloc(sizeof(*d_last_carries) * num_recursive));
-    if (out == nullptr || last == nullptr) {
 
-      if (last != nullptr)
-        free(last);
-      if (out != nullptr)
-        free(out);
+    if constexpr (num_recursive > 0) {
+      // Accumulate in double precision: the chunk transition factors come
+      // from a recursion that runs over a full chunk.
+      using acc_t = std::conditional_t<is_complex_v<FilterType>,
+                                       cuda::std::complex<double>, double>;
 
-      MATX_THROW(matxCudaError, "allocation error");
-    }
+      constexpr size_t chunk = detail_filter::RECURSIVE_CHUNK_SIZE;
 
-    for (uint32_t row = 0; row < num_recursive; row++) {
-      for (uint32_t col = 0; col < CORR_COLS * RECURSIVE_VALS_PER_THREAD;
-           col++) {
-        // There are an implicit num_recursive columns prior to
-        // the actual coefficients beginning that are needed for computation
-        FilterType res;
-        if constexpr (cuda::std::is_same_v<FilterType, COMPLEX_TYPE>) {
-          res.x = 0;
-          res.y = 0;
-        }
-        else {
-          res = 0;
-        }
-
-        for (uint32_t k = 0; k < num_recursive; k++) {
-          int offs = col - k - 1;
-          if (offs < 0) {
-            // We're in the implicit coefficients
-            if constexpr (cuda::std::is_same_v<FilterType, COMPLEX_TYPE>) {
-              res = (static_cast<int>(row) + 1 == -offs)
-                        ? cuCaddf(res, coeffs[k])
-                        : res;
+      // resp[j * chunk + n] is the zero-input response at position n of a
+      // chunk whose preceding outputs are y[-j-1] = 1 and all others 0.
+      std::vector<acc_t> resp(num_recursive * chunk);
+      for (size_t j = 0; j < num_recursive; j++) {
+        for (size_t n = 0; n < chunk; n++) {
+          acc_t res{};
+          for (size_t k = 0; k < num_recursive; k++) {
+            const int64_t prev = static_cast<int64_t>(n) - static_cast<int64_t>(k) - 1;
+            if (prev >= 0) {
+              res += static_cast<acc_t>(coeffs[k]) * resp[j * chunk + static_cast<size_t>(prev)];
             }
-            else {
-              res += (static_cast<int>(row) + 1 == -offs) ? coeffs[k] : 0;
+            else if (prev == -static_cast<int64_t>(j) - 1) {
+              res += static_cast<acc_t>(coeffs[k]);
             }
           }
-          else {
-            if constexpr (cuda::std::is_same_v<FilterType, COMPLEX_TYPE>) {
-              res = cuCaddf(
-                  res, cuCmulf(coeffs[k], out[row * CORR_COLS + col - k - 1]));
-            }
-            else {
-              res += coeffs[k] * out[row * CORR_COLS + col - k - 1];
-            }
-          }
+          resp[j * chunk + n] = res;
         }
+      }
 
-        if (col < CORR_COLS) {
-          out[row * CORR_COLS + col] = res;
+      // In-block correction factors cover one 1024-sample sub-block.
+      for (size_t j = 0; j < num_recursive; j++) {
+        for (size_t n = 0; n < detail_filter::CORR_COLS; n++) {
+          h_tables[CORR_OFFSET + j * detail_filter::CORR_COLS + n] =
+              static_cast<FilterType>(resp[j * chunk + n]);
         }
-        else if (col == CORR_COLS * RECURSIVE_VALS_PER_THREAD - 1) {
-          last[row] = res;
+      }
+
+      // Chunk transition matrix used by the inter-chunk look-back. With the
+      // carried state s[i] = y[end - 1 - i] (newest first), the full state at
+      // the end of a chunk is s_next[i] = partial[i] + sum_j T[i][j] * s_prev[j],
+      // where T[i][j] is the response at position chunk - 1 - i to y[-j-1] = 1.
+      for (size_t i = 0; i < num_recursive; i++) {
+        for (size_t j = 0; j < num_recursive; j++) {
+          h_tables[TRANS_OFFSET + i * num_recursive + j] =
+              static_cast<FilterType>(resp[j * chunk + chunk - 1 - i]);
         }
       }
     }
-
-    // Copy to device
-    MATX_CUDA_CHECK(cudaMemcpy(d_corr, out,
-                               sizeof(*out) * num_recursive * CORR_COLS,
-                               cudaMemcpyHostToDevice));
-    MATX_CUDA_CHECK(cudaMemcpy(d_last_carries, last,
-                               sizeof(*last) * num_recursive,
-                               cudaMemcpyHostToDevice));
-
-    free(out);
-    free(last);
   }
 
-  // Keep copy if we take the fast path and don't need pointer transformations
-  matx::tensor_t<FilterType, 1> h_nonr_copy;
-  FilterType *d_corr = nullptr;
-  FilterType *d_nrec = nullptr;
-  FilterType *d_full_carries = nullptr;
-  FilterType *d_part_carries = nullptr;
-  volatile int *d_status = nullptr;
-  FilterType *d_last_carries = nullptr;
-  index_t batches;
-  index_t sig_len;
-  index_t num_chunks;
+  FilterType *d_tables_ = nullptr;
 };
 
 /**
  * Parameters needed to execute a recursive filter.
  */
 struct FilterParams_t {
-  std::vector<std::any> rec; // Type erasure on filter type
-  std::vector<std::any> nonrec;
-  MatXDataType_t dtype; // Input type
-  MatXDataType_t ftype; // Filter type
+  std::vector<uint8_t> rec;    // Raw bytes of the recursive coefficients
+  std::vector<uint8_t> nonrec; // Raw bytes of the non-recursive coefficients
+  std::type_index plan_type{typeid(void)}; // Filter type and tap counts
   size_t hash;
 };
 
+template <typename T, size_t N>
+std::vector<uint8_t> FilterCoeffBytes(const cuda::std::array<T, N> &c)
+{
+  std::vector<uint8_t> bytes(sizeof(T) * N);
+  if constexpr (N > 0) {
+    std::memcpy(bytes.data(), c.data(), bytes.size());
+  }
+  return bytes;
+}
+
 /**
- * Crude hash on filter to get a reasonably good delta for collisions. This
- * doesn't need to be perfect, but fast enough to not slow down lookups, and
- * different enough so the common filter parameters change
+ * Hash on the filter key. Collisions are resolved by FilterParamsKeyEq.
  */
 struct FilterParamsKeyHash {
   std::size_t operator()(const FilterParams_t &k) const noexcept
@@ -319,28 +438,13 @@ struct FilterParamsKeyHash {
 
 /**
  * Test filter parameters for equality. Unlike the hash, all parameters must
- * match.
+ * match: the plan holds coefficient-derived correction factors.
  */
 struct FilterParamsKeyEq {
   bool operator()(const FilterParams_t &l, const FilterParams_t &t) const
       noexcept
   {
-    if (l.dtype == t.dtype && l.ftype == t.ftype &&
-        l.rec.size() == t.rec.size() && l.nonrec.size() == t.nonrec.size()) {
-      // // Now check the coefficients match
-      // for (size_t i = 0; i < l.rec.size(); i++) {
-      //   if (MatXAnyCmp(l.rec[i], t.rec[i], l.ftype) == false) {
-      //     return false;
-      //   }
-      // }
-      // for (size_t i = 0; i < l.nonrec.size(); i++) {
-      //   if (MatXAnyCmp(l.nonrec[i], t.nonrec[i], l.ftype) == false) {
-      //     return false;
-      //   }
-      // }
-    }
-
-    return true;
+    return l.plan_type == t.plan_type && l.rec == t.rec && l.nonrec == t.nonrec;
   }
 };
 
@@ -365,12 +469,14 @@ using filter_cache_t = std::unordered_map<FilterParams_t, std::any, FilterParams
  * @note If you are only using non-recursive filters, it's advised to use the
  *convolution API directly instead since it can be easier to use.
  *
+ * The returned plan depends only on the coefficients. Its Exec() accepts any
+ * output and input tensors of matching shape, filtering the last dimension
+ * and treating the leading dimensions as batches.
+ *
  * @tparam NR
  *   Number of recursive coefficients
  * @tparam NNR
  *   Number of non-recursive coefficients
- * @tparam RANK
- *   Rank of input and output signal
  * @tparam OutType
  *   Ouput type
  * @tparam InType
@@ -379,9 +485,9 @@ using filter_cache_t = std::unordered_map<FilterParams_t, std::any, FilterParams
  *   Filter type
  *
  * @param o
- *   Output tensor
+ *   Output tensor. Not used by the plan; kept for API compatibility.
  * @param i
- *   Input tensor
+ *   Input tensor. Not used by the plan; kept for API compatibility.
  * @param h_rec
  *   Vector of recursive coefficients
  * @param h_nonrec
@@ -389,25 +495,13 @@ using filter_cache_t = std::unordered_map<FilterParams_t, std::any, FilterParams
  **/
 template <size_t NR, size_t NNR, typename OutType, typename InType,
           typename FilterType>
-auto matxMakeFilter(OutType &o, const InType &i,
+auto matxMakeFilter([[maybe_unused]] OutType &o, [[maybe_unused]] const InType &i,
                            const cuda::std::array<FilterType, NR> &h_rec,
                            const cuda::std::array<FilterType, NNR> &h_nonrec)
 {
   MATX_NVTX_START("", matx::MATX_NVTX_LOG_API)
 
-  auto rec_v = make_tensor<FilterType>({static_cast<index_t>(h_rec.size())});
-  auto nonrec_v = make_tensor<FilterType>({static_cast<index_t>(h_nonrec.size())});
-
-  for (size_t j = 0; j < h_rec.size(); j++) {
-    rec_v(static_cast<index_t>(j)) = h_rec[j];
-  }
-
-  for (size_t j = 0; j < h_nonrec.size(); j++) {
-    nonrec_v(static_cast<index_t>(j)) = h_nonrec[j];
-  }
-
-  return std::make_shared<detail::matxFilter_t<NR, NNR, OutType, InType, FilterType>>(
-      o, i, rec_v, nonrec_v);
+  return std::make_shared<detail::matxFilter_t<NR, NNR, FilterType>>(h_rec, h_nonrec);
 }
 
 
@@ -461,23 +555,26 @@ void filter_impl([[maybe_unused]] OutType &o, [[maybe_unused]] const InType &i,
 {
   MATX_NVTX_START("", matx::MATX_NVTX_LOG_API)
 
-  // Get parameters required by these tensors
+  using cache_val_type = detail::matxFilter_t<NR, NNR, FilterType>;
+
+  // The plan depends only on the filter type, tap counts and coefficients
   auto params = detail::FilterParams_t();
-  auto rhash = detail::PodArrayToHash<FilterType, NR>(h_rec);
-  auto nrhash = detail::PodArrayToHash<FilterType, NNR>(h_nonrec);
+  params.rec = detail::FilterCoeffBytes(h_rec);
+  params.nonrec = detail::FilterCoeffBytes(h_nonrec);
+  params.plan_type = std::type_index(typeid(cache_val_type));
 
-  for (size_t j = 0; j < h_rec.size(); j++) {
-    params.rec.push_back(h_rec[j]);
-  }
-  for (size_t j = 0; j < h_nonrec.size(); j++) {
-    params.nonrec.push_back(h_nonrec[j]);
-  }
+  const auto combine = [](size_t seed, size_t v) {
+    return seed ^ (v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+  };
+  const auto bytes_hash = [](const std::vector<uint8_t> &b) {
+    return std::hash<std::string_view>()(
+        std::string_view(reinterpret_cast<const char *>(b.data()), b.size()));
+  };
+  size_t hash = params.plan_type.hash_code();
+  hash = combine(hash, bytes_hash(params.rec));
+  hash = combine(hash, bytes_hash(params.nonrec));
+  params.hash = hash;
 
-  params.dtype = detail::TypeToInt<typename InType::value_type>();
-  params.ftype = detail::TypeToInt<FilterType>(); // Update when we support different types
-  params.hash = rhash + nrhash;
-
-  using cache_val_type = detail::matxFilter_t<NR, NNR, OutType, InType, FilterType>;
   auto cache_id = detail::GetCacheIdFromType<detail::filter_cache_t>();
   MATX_LOG_DEBUG("Filter transform: cache_id={}, NR={}, NNR={}", cache_id, NR, NNR);
   detail::GetCache().LookupAndExec<detail::filter_cache_t>(

@@ -197,6 +197,10 @@ static constexpr int MAX_VEC_WIDTH_BYTES = 32;
 static constexpr int MAX_VEC_WIDTH_BYTES = 16;
 #endif
 
+// Threads per warp on every supported NVIDIA GPU. Left in namespace matx
+// rather than detail for backward compatibility.
+static constexpr unsigned int WARP_SIZE = 32;
+
 
 #if defined(__CUDACC__)
   #define MATX_LOOP_UNROLL _Pragma("unroll")
