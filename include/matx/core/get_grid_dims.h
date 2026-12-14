@@ -373,7 +373,6 @@ inline bool get_grid_dims_block_2d(dim3 &blocks, dim3 &threads,
   }
   else if constexpr (RANK > 4) {
     MATX_THROW(matxNotSupported, "Block2D grid dims not supported for rank > 4");
-    return true;
   }
   
   if constexpr (RANK >= 2 && RANK <= 4) {
