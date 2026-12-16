@@ -99,6 +99,12 @@ matvec, matmul, and solve::
    (C = matmul(Acoo, B)).run(exec); // only Sparse-Matrix x Matrix (SpMM)
    (X = solve(Acsr, Y)).run(exec);  // only on CSR or (batched) tri-DIA format
 
+Sparse ``matvec`` calls that use cuSPARSE run on the stream supplied to
+``cudaExecutor``. To capture CSR ``matvec`` in a CUDA Graph, run it once
+on the capture stream with the same arguments and contiguous input and
+output vectors. Synchronize the executor before starting capture so the
+cuSPARSE plan and its workspace are ready.
+
 Sparse ``matmul`` supports rank-2 COO, CSR, and CSC inputs with matching
 input and output value types. FP16 and BF16 use float accumulation and require
 COO or CSR storage: cuSPARSE does not support mixed-precision SpMM with CSC.
