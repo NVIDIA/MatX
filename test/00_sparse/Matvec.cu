@@ -33,9 +33,13 @@
 
 #include "assert.h"
 #include "matx.h"
+#include "matx/core/resource_guard.h"
 #include "test_types.h"
 #include "utilities.h"
 #include "gtest/gtest.h"
+
+#include <memory>
+#include <type_traits>
 
 using namespace matx;
 
@@ -167,6 +171,54 @@ TYPED_TEST(MatvecSparseTestsAll, MatvecCSR) {
     }
   }
 
+  MATX_EXIT_HANDLER();
+}
+
+TEST(MatvecSparseTest, MatvecCSRGraphReplay) {
+  MATX_ENTER_HANDLER();
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  detail::CudaStreamGuard stream_guard{stream};
+  cudaExecutor exec{stream};
+
+  // Build the CSR matrix from the same entries as makeA().
+  auto values = make_tensor<float>({5});
+  auto offsets = make_tensor<index_t>({5});
+  auto columns = make_tensor<index_t>({5});
+  values.SetVals({1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+  offsets.SetVals({0, 2, 3, 4, 5});
+  columns.SetVals({0, 1, 1, 2, 3});
+  auto S = experimental::make_tensor_csr(values, offsets, columns, {4, 4});
+  auto B = makeB<float>();
+  auto C = makeC<float>();
+  auto O = make_tensor<float>({4});
+
+  // Initialize the cuSPARSE plan and workspace before capture.
+  (O = matvec(S, B)).run(exec);
+  exec.sync();
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+  (O = matvec(S, B)).run(exec);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, decltype(&cudaGraphDestroy)>
+      graph_guard{graph, cudaGraphDestroy};
+  size_t count = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &count), cudaSuccess);
+  ASSERT_GT(count, 0u);
+
+  cudaGraphExec_t graph_exec;
+  ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0), cudaSuccess);
+  std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, decltype(&cudaGraphExecDestroy)>
+      graph_exec_guard{graph_exec, cudaGraphExecDestroy};
+
+  // Replay with a different input so the warmup output cannot satisfy the check.
+  B.SetVals({2.0f, 4.0f, 6.0f, 8.0f});
+  ASSERT_EQ(cudaGraphLaunch(graph_exec, stream), cudaSuccess);
+  exec.sync();
+  for (index_t i = 0; i < O.Size(0); i++) {
+    EXPECT_FLOAT_EQ(O(i), 2.0f * C(i));
+  }
   MATX_EXIT_HANDLER();
 }
 

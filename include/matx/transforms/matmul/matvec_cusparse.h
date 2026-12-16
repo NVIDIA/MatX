@@ -106,6 +106,8 @@ public:
 
     [[maybe_unused]] cusparseStatus_t ret = cusparseCreate(&handle_);
     MATX_ASSERT(ret == CUSPARSE_STATUS_SUCCESS, matxMatMulError);
+    ret = cusparseSetStream(handle_, params_.stream);
+    MATX_ASSERT(ret == CUSPARSE_STATUS_SUCCESS, matxMatMulError);
 
     // Create cuSPARSE handle for sparse matrix A.
     static_assert(is_sparse_tensor_v<TensorTypeA>);
