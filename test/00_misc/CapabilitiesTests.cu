@@ -420,7 +420,7 @@ TEST(CapabilitiesTests, CudaTensorEPTChecksEveryRowAlignment)
       detail::DeviceAttributes attrs{};
       attrs.cc_major = cc;
       const detail::EPTQueryInput query{false, attrs};
-      const int max_width = query.max_vec_width_bytes / sizeof(T);
+      const int max_width = query.max_vec_width_bytes / static_cast<int>(sizeof(T));
       const auto expect_width = [&](const auto &view, int limit) {
         ExpectRange(detail::get_operator_capability<detail::OperatorCapability::ELEMENTS_PER_THREAD>(view, query),
                     ElementsPerThread::ONE, static_cast<ElementsPerThread>(std::min(max_width, limit)));
