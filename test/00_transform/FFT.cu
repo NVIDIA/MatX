@@ -1781,6 +1781,142 @@ TEST(FFTCUDA, MultiStreamFFT1D)
   MATX_EXIT_HANDLER();
 }
 
+// Transforms expected to need cuFFT work areas, so they run in work areas from
+// MatX's stream-ordered cache. Each transform runs on a new stream so that no
+// larger work area from an earlier transform can hide one that is too small. A
+// complex exponential transforms to a single bin, so every result is checked
+// against its exact value. An undersized work area can still give correct
+// results when the overrun lands in unused memory; run under compute-sanitizer
+// (memcheck), which reports the overrun.
+template <typename T>
+static void CheckFFTWorkspaceTransforms(double tol)
+{
+  using C = cuda::std::complex<T>;
+  constexpr index_t N = 4099;   // prime
+  constexpr index_t Nr = 2 * N; // real signal length; irfft outputs are even
+  constexpr index_t B = 64;     // batch of the 1D transforms
+  constexpr index_t R = 64;     // rows of the 2D transform
+  constexpr index_t kr = 3, kc = 1234;  // the 2D transform's bin
+
+  // One bin per batch row, below N / 2 so that the R2C output holds it
+  const auto bin = [](index_t b) { return (37 * b + 5) % (N / 2); };
+  const auto phase = [](index_t k, index_t n, index_t len) {
+    return 2.0 * cuda::std::numbers::pi * static_cast<double>((k * n) % len) / static_cast<double>(len);
+  };
+
+  // Destroys the streams and clears the caches on every return, including a
+  // failed ASSERT. The cache holds work areas allocated on these streams, and
+  // ClearCaches() must not free them on the destroyed streams.
+  std::array<cudaStream_t, 5> streams{};
+  struct Teardown {
+    std::array<cudaStream_t, 5> &streams;
+    ~Teardown() {
+      for (auto st : streams) {
+        if (st != nullptr) {
+          EXPECT_EQ(cudaStreamDestroy(st), cudaSuccess);
+        }
+      }
+      ClearCaches();
+      EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+  };
+  [[maybe_unused]] Teardown teardown{streams};
+  for (auto &st : streams) {
+    ASSERT_EQ(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), cudaSuccess);
+  }
+
+  auto x = make_tensor<C>({B, N});
+  auto X = make_tensor<C>({B, N});
+  auto y = make_tensor<C>({B, N});
+  auto xr = make_tensor<T>({B, Nr});
+  auto Xr = make_tensor<C>({B, Nr / 2 + 1});
+  auto Xr_in = make_tensor<C>({B, Nr / 2 + 1});
+  auto yr = make_tensor<T>({B, Nr});
+  auto x2 = make_tensor<C>({R, N});
+  auto X2 = make_tensor<C>({R, N});
+  for (index_t b = 0; b < B; b++) {
+    for (index_t n = 0; n < N; n++) {
+      const double ph = phase(bin(b), n, N);
+      x(b, n) = C{static_cast<T>(std::cos(ph)), static_cast<T>(std::sin(ph))};
+    }
+    for (index_t n = 0; n < Nr; n++) {
+      xr(b, n) = static_cast<T>(std::cos(phase(bin(b), n, Nr)));
+    }
+  }
+  for (index_t r = 0; r < R; r++) {
+    for (index_t n = 0; n < N; n++) {
+      const double ph = phase(kr, r, R) + phase(kc, n, N);
+      x2(r, n) = C{static_cast<T>(std::cos(ph)), static_cast<T>(std::sin(ph))};
+    }
+  }
+
+  // Each plan needs a work area, so the transforms below use the cache
+  EXPECT_GT((detail::matxCUDAFFTPlan1D_t<decltype(X), decltype(x)>{X, x}.GetWorkspaceBytes()), size_t{0});
+  EXPECT_GT((detail::matxCUDAFFTPlan1D_t<decltype(Xr), decltype(xr)>{Xr, xr}.GetWorkspaceBytes()), size_t{0});
+  EXPECT_GT((detail::matxCUDAFFTPlan1D_t<decltype(yr), decltype(Xr)>{yr, Xr}.GetWorkspaceBytes()), size_t{0});
+  EXPECT_GT((detail::matxCUDAFFTPlan2D_t<decltype(X2), decltype(x2)>{X2, x2}.GetWorkspaceBytes()), size_t{0});
+
+  (X = fft(x)).run(cudaExecutor{streams[0]});
+  ASSERT_EQ(cudaStreamSynchronize(streams[0]), cudaSuccess);
+  (y = ifft(X)).run(cudaExecutor{streams[1]});
+  (Xr = rfft(xr)).run(cudaExecutor{streams[2]});
+  // cuFFT may overwrite a C2R input, so irfft runs on a copy and Xr stays
+  // intact for the R2C check
+  (Xr_in = Xr).run(cudaExecutor{streams[2]});
+  ASSERT_EQ(cudaStreamSynchronize(streams[2]), cudaSuccess);
+  (yr = irfft(Xr_in)).run(cudaExecutor{streams[3]});
+  (X2 = fft2(x2)).run(cudaExecutor{streams[4]});
+  for (auto &st : streams) {
+    ASSERT_EQ(cudaStreamSynchronize(st), cudaSuccess);
+  }
+
+  // Errors relative to each transform's peak. std::max would drop a NaN, so a
+  // non-finite error is kept as infinity and fails the check below.
+  const auto update_max = [](double &e, double err) {
+    e = std::isfinite(err) ? std::max(e, err) : std::numeric_limits<double>::infinity();
+  };
+  double e_fft = 0, e_ifft = 0, e_rfft = 0, e_irfft = 0, e_fft2 = 0;
+  for (index_t b = 0; b < B; b++) {
+    for (index_t k = 0; k < N; k++) {
+      const double ref = k == bin(b) ? static_cast<double>(N) : 0.0;
+      update_max(e_fft, static_cast<double>(cuda::std::abs(X(b, k) - C{static_cast<T>(ref), 0})) / N);
+      update_max(e_ifft, static_cast<double>(cuda::std::abs(y(b, k) - x(b, k))));
+    }
+    for (index_t k = 0; k <= Nr / 2; k++) {
+      const double ref = k == bin(b) ? Nr / 2.0 : 0.0;
+      update_max(e_rfft, static_cast<double>(cuda::std::abs(Xr(b, k) - C{static_cast<T>(ref), 0})) / (Nr / 2.0));
+    }
+    for (index_t n = 0; n < Nr; n++) {
+      update_max(e_irfft, std::abs(static_cast<double>(yr(b, n) - xr(b, n))));
+    }
+  }
+  for (index_t r = 0; r < R; r++) {
+    for (index_t k = 0; k < N; k++) {
+      const double ref = (r == kr && k == kc) ? static_cast<double>(R * N) : 0.0;
+      update_max(e_fft2, static_cast<double>(cuda::std::abs(X2(r, k) - C{static_cast<T>(ref), 0})) / (R * N));
+    }
+  }
+  EXPECT_LT(e_fft, tol) << "C2C forward";
+  EXPECT_LT(e_ifft, tol) << "C2C inverse";
+  EXPECT_LT(e_rfft, tol) << "R2C";
+  EXPECT_LT(e_irfft, tol) << "C2R";
+  EXPECT_LT(e_fft2, tol) << "2D C2C";
+}
+
+TEST(FFTCUDA, StreamWorkspaceFloat)
+{
+  MATX_ENTER_HANDLER();
+  CheckFFTWorkspaceTransforms<float>(2e-5);
+  MATX_EXIT_HANDLER();
+}
+
+TEST(FFTCUDA, StreamWorkspaceDouble)
+{
+  MATX_ENTER_HANDLER();
+  CheckFFTWorkspaceTransforms<double>(1e-12);
+  MATX_EXIT_HANDLER();
+}
+
 #if CUDA_VERSION >= 12050
 // Runs an FFT on a green-context stream. The plan cache records the stream's
 // context for its cuFFT workspace, which cuStreamGetCtx rejects for

@@ -106,6 +106,16 @@ public:
   static constexpr auto RANK = OutTensorType::Rank();
   static_assert(OutTensorType::Rank() == InTensorType::Rank(), "Input and output FFT ranks must match");
 
+  // The plan owns its cuFFT handle, which the destructor destroys
+  matxCUDAFFTPlan_t(const matxCUDAFFTPlan_t &) = delete;
+  matxCUDAFFTPlan_t &operator=(const matxCUDAFFTPlan_t &) = delete;
+
+  /**
+   * Size in bytes of the work area the plan needs, as cuFFT reported when the
+   * plan was made. Each stream's work area is allocated to at least this size.
+   */
+  size_t GetWorkspaceBytes() const { return workspaceSize; }
+
   /**
    * Execute an FFT in a stream
    *
@@ -293,6 +303,26 @@ protected:
   virtual void Exec(OutTensorType &o, const InTensorType &i, int dir) = 0;
 
   /**
+   * Create the cuFFT plan for params_. The plan does not allocate a work area:
+   * cufftXtMakePlanMany reports the size it needs in workspaceSize, and
+   * BindToStream provides one from the executing stream.
+   */
+  inline void MakePlan()
+  {
+    MATX_CUFFT_ASSERT_STR_EXP(cufftCreate(&this->plan_), CUFFT_SUCCESS);
+    this->handle_created_ = true;
+    MATX_CUFFT_ASSERT_STR_EXP(cufftSetAutoAllocation(this->plan_, false), CUFFT_SUCCESS);
+
+    cufftResult error = cufftXtMakePlanMany(
+        this->plan_, this->params_.fft_rank, this->params_.n, this->params_.inembed,
+        this->params_.istride, this->params_.idist, this->params_.input_type,
+        this->params_.onembed, this->params_.ostride, this->params_.odist,
+        this->params_.output_type, this->params_.batch, &this->workspaceSize,
+        this->params_.exec_type);
+    MATX_CUFFT_ASSERT_STR_EXP(error, CUFFT_SUCCESS);
+  }
+
+  /**
    * Bind the plan to a stream and to that stream's workspace before executing.
    *
    * Plans are shared across streams, so the workspace must come from the stream
@@ -312,7 +342,7 @@ protected:
 
   inline void InternalExec(const void *idata, void *odata, int dir)
   {
-    [[maybe_unused]] cufftResult res = cufftXtExec(this->plan_, (void *)idata, (void *)odata, dir);
+    cufftResult res = cufftXtExec(this->plan_, (void *)idata, (void *)odata, dir);
     MATX_CUFFT_ASSERT_STR_EXP(res, CUFFT_SUCCESS);
   }
 
@@ -345,14 +375,17 @@ protected:
   }
 
   virtual ~matxCUDAFFTPlan_t() {
-    cufftDestroy(this->plan_);
+    // A derived constructor can throw before cufftCreate. Once the handle
+    // exists it must be destroyed, even if cufftXtMakePlanMany failed.
+    if (handle_created_) {
+      cufftDestroy(this->plan_);
+    }
   }
 
-  cufftHandle plan_;
+  cufftHandle plan_{};
+  bool handle_created_ = false;
   FftCUDAParams_t params_;
-  void *workspace_;
-  size_t workspaceSize;
-  int fftrank_ = 0;
+  size_t workspaceSize = 0;
 };
 
 /**
@@ -389,18 +422,12 @@ public:
  *   Output view
  * @param i
  *   Input view
- * @param stream
- *   CUDA stream in which device memory allocations may be made
  *
  * */
 matxCUDAFFTPlan1D_t(OutTensorType &o, const InTensorType &i)
 {
   MATX_NVTX_START("", matx::MATX_NVTX_LOG_INTERNAL)
 
-  int dev;
-  MATX_CUDA_CHECK(cudaGetDevice(&dev));
-
-  this->workspace_ = nullptr;
   this->params_ = this->GetFFTParams(o, i, 1);
 
   // Sizes are checked in GetFFTParams, which runs on every call before the cache lookup
@@ -420,29 +447,7 @@ matxCUDAFFTPlan1D_t(OutTensorType &o, const InTensorType &i)
     }
   }
 
-  cufftCreate(&this->plan_);
-
-  // We allocate our own workspace
-  cufftSetAutoAllocation(this->plan_, false);
-
-  [[maybe_unused]] cufftResult error;
-  error = cufftXtGetSizeMany(this->plan_, 1, this->params_.n, this->params_.inembed,
-                      this->params_.istride, this->params_.idist,
-                      this->params_.input_type, this->params_.onembed,
-                      this->params_.ostride, this->params_.odist,
-                      this->params_.output_type, this->params_.batch,
-                      &this->workspaceSize, this->params_.exec_type);
-
-  MATX_CUFFT_ASSERT_STR_EXP(error, CUFFT_SUCCESS);
-
-  error = cufftXtMakePlanMany(
-      this->plan_, 1, this->params_.n, this->params_.inembed,
-      this->params_.istride, this->params_.idist, this->params_.input_type,
-      this->params_.onembed, this->params_.ostride, this->params_.odist,
-      this->params_.output_type, this->params_.batch, &this->workspaceSize,
-      this->params_.exec_type);
-
-  MATX_CUFFT_ASSERT_STR_EXP(error, CUFFT_SUCCESS);
+  this->MakePlan();
 }
 
 private:
@@ -495,8 +500,6 @@ virtual void inline Exec(OutTensorType &o, const InTensorType &i,
  *   Output view data type
  * @tparam T2
  *   Input view data type
- * @param stream
- *   CUDA stream in which device memory allocations may be made
  */
 template <typename OutTensorType, typename InTensorType = OutTensorType>
 class matxCUDAFFTPlan2D_t : public matxCUDAFFTPlan_t<OutTensorType, InTensorType> {
@@ -520,10 +523,6 @@ public:
 
     MATX_NVTX_START("", matx::MATX_NVTX_LOG_INTERNAL)
 
-    int dev;
-    MATX_CUDA_CHECK(cudaGetDevice(&dev));
-
-    this->workspace_ = nullptr;
     this->params_ = this->GetFFTParams(o, i, 2);
 
     // Sizes are checked in GetFFTParams, which runs on every call before the cache lookup
@@ -543,28 +542,7 @@ public:
       }
     }
 
-    cufftCreate(&this->plan_);
-
-    // We allocate our own workspace
-    cufftSetAutoAllocation(this->plan_, false);
-
-    [[maybe_unused]] cufftResult error;
-    error = cufftXtGetSizeMany(this->plan_, 2, this->params_.n, this->params_.inembed,
-                       this->params_.istride, this->params_.idist,
-                       this->params_.input_type, this->params_.onembed,
-                       this->params_.ostride, this->params_.odist,
-                       this->params_.output_type, this->params_.batch,
-                       &this->workspaceSize, this->params_.exec_type);
-    MATX_CUFFT_ASSERT_STR_EXP(error, CUFFT_SUCCESS);
-
-    error = cufftXtMakePlanMany(
-        this->plan_, 2, this->params_.n, this->params_.inembed,
-        this->params_.istride, this->params_.idist, this->params_.input_type,
-        this->params_.onembed, this->params_.ostride, this->params_.odist,
-        this->params_.output_type, this->params_.batch, &this->workspaceSize,
-        this->params_.exec_type);
-
-    MATX_CUFFT_ASSERT_STR_EXP(error, CUFFT_SUCCESS);
+    this->MakePlan();
   }
 
 private:
