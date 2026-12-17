@@ -1408,7 +1408,7 @@ MATX_IGNORE_WARNING_POP_GCC
           // Curently, this is only true for vector types (e.g., double3) and we use one EPT for these cases.
           return cuda::std::array<detail::ElementsPerThread, 2>{detail::ElementsPerThread::ONE, detail::ElementsPerThread::ONE};
         } else {
-          const int type_width_bytes = static_cast<int>(sizeof(T));
+          constexpr int type_width_bytes = static_cast<int>(sizeof(T));
           if constexpr (Rank() > 0) {
             if (Stride(Rank() - 1) == 0) {
               // Read-only final-dimension broadcasts need one scalar load per
