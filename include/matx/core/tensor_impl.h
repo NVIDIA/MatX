@@ -1408,19 +1408,19 @@ MATX_IGNORE_WARNING_POP_GCC
           // Curently, this is only true for vector types (e.g., double3) and we use one EPT for these cases.
           return cuda::std::array<detail::ElementsPerThread, 2>{detail::ElementsPerThread::ONE, detail::ElementsPerThread::ONE};
         } else {
+          constexpr int type_width_bytes = static_cast<int>(sizeof(T));
           if constexpr (Rank() > 0) {
             if (Stride(Rank() - 1) == 0) {
               // Read-only final-dimension broadcasts need one scalar load per
               // vector, regardless of pointer or outer-stride vector alignment.
               // SetOp separately prevents vector stores to these destinations.
-              const int width = in.jit ? 32 : in.max_vec_width_bytes / sizeof(T);
+              const int width = in.jit ? 32 : in.max_vec_width_bytes / type_width_bytes;
               return cuda::std::array<detail::ElementsPerThread, 2>{
                   detail::ElementsPerThread::ONE,
                   static_cast<detail::ElementsPerThread>(width)};
             }
           }
           // Set to the max ILP if possible and let the dispatch routine reduce it if needed
-          const int type_width_bytes = static_cast<int>(sizeof(T));
           int width = in.jit ? 32 : in.max_vec_width_bytes / type_width_bytes;
           while (width > 1) {
             bool aligned_rows = true;
