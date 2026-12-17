@@ -33,6 +33,8 @@
 #pragma once
 
 
+#include <atomic>
+
 #include "matx/core/type_utils.h"
 #include "matx/core/nvtx.h"
 #include "matx/core/operator_utils.h"
@@ -42,13 +44,106 @@ namespace matx
 {
 
 namespace detail {
+  /**
+   * Host-owned filter coefficients, shared by copies of a filter() operator.
+   *
+   * The coefficients are only used on the host, so only a pointer travels with
+   * the operator: up to 1024 FIR taps (16 KB of complex<double>) would
+   * otherwise take half of a kernel's parameter space, and be copied by every
+   * thread of a kernel that copies the operator. Kernels may copy the operator
+   * on the device (conv1d's direct kernel copies its filter operand, for
+   * example), so copying and destroying a reference must be valid in device
+   * code. The reference count is only touched on the host, and device code
+   * never dereferences the pointer: device copies are plain pointer copies,
+   * so it does not matter that a kernel can still be running after the host
+   * operator, and the coefficients, have been destroyed.
+   */
+  template <typename FilterType, size_t NR, size_t NNR>
+  class FilterCoeffsRef {
+    public:
+      struct Coeffs {
+        cuda::std::array<FilterType, NR> rec;
+        cuda::std::array<FilterType, NNR> nonrec;
+        std::atomic<int> refs{1};
+      };
+
+      __MATX_HOST__ FilterCoeffsRef(const cuda::std::array<FilterType, NR> &rec,
+                                    const cuda::std::array<FilterType, NNR> &nonrec)
+          : p_(new Coeffs{rec, nonrec}) {}
+
+      __MATX_HOST__ __MATX_DEVICE__ FilterCoeffsRef(const FilterCoeffsRef &other) : p_(other.p_)
+      {
+#ifndef __CUDA_ARCH__
+        Retain();
+#endif
+      }
+
+      __MATX_HOST__ __MATX_DEVICE__ FilterCoeffsRef(FilterCoeffsRef &&other) noexcept : p_(other.p_)
+      {
+        other.p_ = nullptr;
+      }
+
+      __MATX_HOST__ __MATX_DEVICE__ FilterCoeffsRef &operator=(const FilterCoeffsRef &other)
+      {
+        if (this != &other) {
+#ifndef __CUDA_ARCH__
+          Release();
+#endif
+          p_ = other.p_;
+#ifndef __CUDA_ARCH__
+          Retain();
+#endif
+        }
+        return *this;
+      }
+
+      __MATX_HOST__ __MATX_DEVICE__ FilterCoeffsRef &operator=(FilterCoeffsRef &&other) noexcept
+      {
+        if (this != &other) {
+#ifndef __CUDA_ARCH__
+          Release();
+#endif
+          p_ = other.p_;
+          other.p_ = nullptr;
+        }
+        return *this;
+      }
+
+      __MATX_HOST__ __MATX_DEVICE__ ~FilterCoeffsRef()
+      {
+#ifndef __CUDA_ARCH__
+        Release();
+#endif
+      }
+
+      __MATX_HOST__ const cuda::std::array<FilterType, NR> &Rec() const { return p_->rec; }
+      __MATX_HOST__ const cuda::std::array<FilterType, NNR> &NonRec() const { return p_->nonrec; }
+
+    private:
+      __MATX_HOST__ void Retain() const
+      {
+        if (p_ != nullptr) {
+          p_->refs.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+
+      __MATX_HOST__ void Release()
+      {
+        if (p_ != nullptr && p_->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          delete p_;
+        }
+        p_ = nullptr;
+      }
+
+      Coeffs *p_ = nullptr;
+  };
+
   template<typename OpA, typename FilterType, size_t NR, size_t NNR>
   class FilterOp : public BaseOp<FilterOp<OpA, FilterType, NR, NNR>>
   {
     private:
       typename detail::base_type_t<OpA> a_;
-      cuda::std::array<FilterType, NR> h_rec_;
-      cuda::std::array<FilterType, NNR> h_nonrec_;
+      FilterCoeffsRef<FilterType, NR, NNR> coeffs_;
       mutable uint8_t lifecycle_depth_ = 0;
       cuda::std::array<index_t, OpA::Rank()> out_dims_;
       mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, OpA::Rank()> tmp_out_;
@@ -64,11 +159,26 @@ namespace detail {
         return "filter(" + get_type_str(a_) + ")";
       }
       __MATX_INLINE__ FilterOp(const OpA &a, const cuda::std::array<FilterType, NR> h_rec,
-            const cuda::std::array<FilterType, NNR> h_nonrec) : a_(a), h_rec_(h_rec), h_nonrec_(h_nonrec) { 
+            const cuda::std::array<FilterType, NNR> h_nonrec) : a_(a), coeffs_(h_rec, h_nonrec) {
         MATX_LOG_TRACE("{} constructor: rank={}, NR={}, NNR={}", str(), Rank(), NR, NNR);
         for (int r = 0; r < Rank(); r++) {
           out_dims_[r] = a_.Size(r);
-        }              
+        }
+        // Checked here as well as in the plan: inside a larger expression the
+        // plan runs from the noexcept PreRun(), where a throw would terminate.
+        // An empty input is a no-op, whatever its signal length, as in the plan.
+        if constexpr (NR == 0) {
+          bool empty = false;
+          for (int r = 0; r < Rank(); r++) {
+            empty = empty || out_dims_[r] == 0;
+          }
+          const index_t sig_len = a_.Size(Rank() - 1);
+          if (!empty && sig_len < static_cast<index_t>(NNR)) {
+            MATX_THROW(matxInvalidSize,
+                       "filter() without recursive coefficients needs a signal at least as long as "
+                       "h_nonrec");
+          }
+        }
       }
 
       constexpr __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ index_t Size(int dim) const
@@ -98,7 +208,39 @@ namespace detail {
       void Exec(Out &&out, Executor &&ex) const {
         static_assert(is_cuda_executor_v<Executor>, "filter() only supports the CUDA executor currently");   
 
-        filter_impl(cuda::std::get<0>(out), a_, h_rec_, h_nonrec_, ex);
+#ifdef MATX_EN_UNSAFE_ALIAS_DETECTION
+        // filter() reads input samples from other positions than the one it
+        // writes (each block reads the previous block's last inputs), so even
+        // an output with the input's exact layout is unsafe. Checked here, where
+        // the real output is known: inside a larger expression it is a fresh
+        // temporary, and assigned directly it is the caller's tensor. The check
+        // is conservative: a transform inside the input forwards the query to
+        // its own inputs, so filter(conv1d(x, ...)) assigned to x is flagged
+        // even though conv1d writes a temporary first.
+        {
+          const auto &o = cuda::std::get<0>(out);
+          bool empty = false;
+          for (int r = 0; r < Rank(); r++) {
+            empty = empty || o.Size(r) == 0;
+          }
+          if (!empty) {
+            auto range = detail::get_memory_range(o, false);
+            if (range.start_ptr != nullptr) {
+              range.permutes_input_output = true;
+              if (detail::get_operator_capability<OperatorCapability::ALIASED_MEMORY>(a_, range)) {
+                // A direct assignment has already run InnerPreRun() on the
+                // input; undo it so nested temporaries are freed and their
+                // lifecycle depths are restored before throwing.
+                InnerPostRun(o.Shape(), ex);
+                MATX_THROW(matxInvalidParameter,
+                           "Possible aliased memory detected: filter() output overlaps its input");
+              }
+            }
+          }
+        }
+#endif
+
+        filter_impl(cuda::std::get<0>(out), a_, coeffs_.Rec(), coeffs_.NonRec(), ex);
       }
 
       static __MATX_INLINE__ constexpr __MATX_HOST__ __MATX_DEVICE__ int32_t Rank()

@@ -40,7 +40,6 @@
 #include "matx/core/dlpack.h"
 #include "matx/core/capabilities.h"
 #include "matx/core/make_tensor.h"
-#include "matx/kernels/utility.cuh"
 #include "matx/transforms/copy.h"
 #include <cuda/std/__algorithm/max.h>
 
@@ -78,7 +77,7 @@ namespace matx
     MATX_NVTX_START("", matx::MATX_NVTX_LOG_API)
 
     if constexpr (is_tensor_view_v<Op>) {
-      return static_cast<size_t>(op.TotalSize());
+      return static_cast<index_t>(op.TotalSize());
     }
     else {
       index_t total = 1;
@@ -89,6 +88,31 @@ namespace matx
       return total;
     }
   }
+
+  namespace detail {
+  /**
+   * @brief Number of batches of a transform over the last inner_dims dimensions
+   * of op: the product of its other (leading) extents.
+   *
+   * The count must itself fit index_t. That always holds with a 64-bit index_t,
+   * and for storage-backed operands when offset_t is also 32-bit. With
+   * MATX_BUILD_32_BIT_SIZES (32-bit index_t, 64-bit offset_t) it means fewer
+   * than 2^31 batches, which the kernels' index_t batch indexing assumes too.
+   *
+   * @param op Operator
+   * @param inner_dims Number of trailing dimensions each batch covers
+   * @return Batch count
+   */
+  template <typename Op>
+  index_t BatchCount(const Op &op, int inner_dims = 1)
+  {
+    index_t batches = 1;
+    for (int d = 0; d < op.Rank() - inner_dims; d++) {
+      batches *= op.Size(d);
+    }
+    return batches;
+  }
+  } // namespace detail
 
 
   /**

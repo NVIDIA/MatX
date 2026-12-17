@@ -38,6 +38,85 @@
 
 using namespace matx;
 
+TEST(NvtxSourceTests, DeterministicColors)
+{
+  const auto color = detail::nvtx_source_color("file.cu", 42, "sin");
+  EXPECT_NE(color, detail::nvtx_source_color("other.cu", 42, "sin"));
+  EXPECT_NE(color, detail::nvtx_source_color("file.cu", 43, "sin"));
+  EXPECT_NE(color, detail::nvtx_source_color("file.cu", 42, "cos"));
+  // Intervening calls must not change the color for the original key.
+  EXPECT_EQ(color, detail::nvtx_source_color("file.cu", 42, "sin"));
+  EXPECT_EQ(color >> 24, 0xffu);
+  for (unsigned int shift = 0; shift < 24; shift += 8) {
+    const auto channel = (color >> shift) & 0xffu;
+    EXPECT_GE(channel, 64u);
+    EXPECT_LE(channel, 223u);
+  }
+}
+
+TEST(NvtxSourceTests, SourceRange)
+{
+  [[maybe_unused]] const uint32_t expectedLine = __LINE__ + 1;
+  const auto loc = detail::SourceLocation::current();
+  MATX_NVTX_START_SOURCE("Source range", matx::MATX_NVTX_LOG_API, loc)
+#if MATX_HAS_STD_SOURCE_LOCATION
+  EXPECT_STREQ(loc.file_name(), __FILE__);
+  EXPECT_EQ(loc.line(), expectedLine);
+#else
+  EXPECT_STREQ(loc.file_name(), "");
+  EXPECT_EQ(loc.line(), 0u);
+#endif
+}
+
+TEST(NvtxSourceTests, MacroLocation)
+{
+  const uint32_t expectedLine = __LINE__ + 1;
+  const auto loc = MATX_DETAIL_SOURCE_LOCATION();
+  EXPECT_STREQ(loc.file_name(), __FILE__);
+  EXPECT_EQ(loc.line(), expectedLine);
+}
+
+TEST(NvtxSourceTests, RunOverloads)
+{
+  auto x = make_tensor<float>({4});
+  auto y = make_tensor<float>({4});
+  (x = 0.0f).run();
+  (y = sin(x)).run();
+  cudaExecutor exec{0};
+  (y = sin(x)).run(exec);
+  (y = sin(x)).run(static_cast<cudaStream_t>(nullptr));
+  cudaEvent_t event;
+  ASSERT_EQ(cudaEventCreate(&event), cudaSuccess);
+  (y = sin(x)).run(event);
+  ASSERT_EQ(cudaEventSynchronize(event), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(event), cudaSuccess);
+  for (index_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(y(i), 0.0f);
+  }
+}
+
+TEST(NvtxSourceTests, ManualRanges)
+{
+  [[maybe_unused]] int first = MATX_NVTX_START_RANGE("Manual auto ID")
+  [[maybe_unused]] int second = MATX_NVTX_START_RANGE("Manual explicit level", MATX_NVTX_LOG_API)
+  {
+    MATX_NVTX_START_RANGE("Manual explicit ID", MATX_NVTX_LOG_API, 98765)
+  }
+#ifdef MATX_NVTX_FLAGS
+  // The explicit range must outlive the scope that started it.
+  EXPECT_EQ(nvtx_eventMap.count(first), 1u);
+  EXPECT_EQ(nvtx_eventMap.count(second), 1u);
+  EXPECT_EQ(nvtx_eventMap.count(98765), 1u);
+#else
+  EXPECT_EQ(first, 0);
+  EXPECT_EQ(second, 0);
+#endif
+  MATX_NVTX_END_RANGE(first)
+  MATX_NVTX_END_RANGE(second)
+  MATX_NVTX_END_RANGE(98765)
+  EXPECT_EQ(nvtx_eventMap.count(98765), 0u);
+}
+
 class NvtxIOTests : public ::testing::Test 
 {
 protected:

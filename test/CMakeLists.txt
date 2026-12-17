@@ -12,12 +12,14 @@ set (test_sources
     00_misc/ErrorTests.cu
     00_misc/FloatFloatTests.cu
     00_misc/GridDimTests.cu
+    00_misc/HalfComplexTests.cu
     00_misc/ProfilingTests.cu
     00_misc/PropertyTests.cu
     00_misc/TensorAccessorTests.cu
     00_tensor/BasicTensorTests.cu
     00_tensor/DLPackTests.cu
     00_tensor/MakeTensorTests.cu
+    00_tensor/MinimalTensorTests.cu
     00_tensor/CUBTests.cu
     00_tensor/Storage.cu
     00_tensor/ViewTests.cu
@@ -50,6 +52,7 @@ set (test_sources
     00_solver/QR.cu
     00_solver/QR2.cu
     00_solver/QREcon.cu
+    00_solver/SolverStatus.cu
     00_solver/SVD.cu
     00_solver/Eigen.cu
     00_solver/Det.cu
@@ -157,6 +160,17 @@ function(create_test_executable test_file)
     else()
         target_compile_options(${target_name} PRIVATE ${WARN_FLAGS})
         target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${MATX_CUDA_FLAGS}>)
+
+        # GCC 13 can diagnose a potential null dereference in Thrust's inlined
+        # OpenMP reductions when compiling optimized CUDA test code.
+        if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+            CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND IS_NVCPP EQUAL -1 AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "13" AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_LESS "14")
+            target_compile_options(${target_name} PRIVATE
+                "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CUDA>>:-Xcompiler=-Wno-error=null-dereference>"
+            )
+        endif()
     endif()
 
     target_include_directories(${target_name} PRIVATE "${target_inc}")
@@ -174,6 +188,18 @@ endfunction()
 foreach(test_file ${test_sources})
     create_test_executable(${test_file})
 endforeach()
+
+target_sources(test_00_tensor_MinimalTensorTests PRIVATE
+    00_tensor/MinimalTensorBeforeMatx.cu
+    00_tensor/MinimalTensorAfterMatx.cu)
+
+add_library(test_minimal_tensor_host OBJECT 00_tensor/MinimalTensorHost.cpp)
+target_link_libraries(test_minimal_tensor_host PRIVATE matx::matx)
+add_dependencies(test_00_tensor_MinimalTensorTests test_minimal_tensor_host)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME test_00_tensor_MinimalTensorIncludes
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/00_tensor/MinimalTensorIncludes.py)
 
 # Create individual executables for proprietary tests
 foreach(test_file ${proprietary_sources})

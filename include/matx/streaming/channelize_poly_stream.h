@@ -48,6 +48,13 @@
 // (mod lcm(M, D)). The retain length alone encodes the alignment, so no absolute
 // counters are kept (overflow-safe). The output is rank-2 [blocks, M]; we window
 // the block (time) dimension and keep all channels.
+//
+// Batching. An object built with a batch shape channelizes that many
+// independent streams with a shared filter: segments are [batch..., n],
+// outputs [batch..., blocks, M], and the retained history is one
+// [batch..., history] tensor. All streams see the same segment sizes, so the
+// retain length and block window are shared scalars, and each feed()/flush()
+// is one batched channelize_poly launch rather than one per stream.
 
 #pragma once
 
@@ -88,19 +95,44 @@ struct ChannelizePolyStreamParams {
  * (row) is one output time step across all channels. The only stream state is
  * a small retained-history buffer; no allocation scales with the segment size.
  * All work runs asynchronously on the executor bound at construction. An object
- * serves one stream at a time and is not thread-safe.
+ * serves one stream (or, when batched, one batch of streams) at a time and is
+ * not thread-safe.
+ *
+ * @tparam BATCH_RANK Number of leading batch dimensions (0 for a single
+ *   stream). A batched object channelizes every stream of its batch shape
+ *   with a shared filter: segments are [batch..., n] and outputs
+ *   [batch..., blocks, num_channels].
  */
-template <typename InType, typename FilterOp, typename Exec>
+template <typename InType, typename FilterOp, typename Exec, int BATCH_RANK = 0>
 class ChannelizePolyStream {
+  static_assert(BATCH_RANK >= 0, "ChannelizePolyStream: BATCH_RANK must be non-negative");
+  // Rank of segments and the retain buffer (batch dims, then time), and of
+  // outputs (batch dims, then blocks and channels).
+  static constexpr int RANK = BATCH_RANK + 1;
+  static constexpr int OUT_RANK = BATCH_RANK + 2;
+
 public:
+  /// Shape of the batch dimensions (empty for an unbatched stream)
+  using batch_shape_type = cuda::std::array<index_t, BATCH_RANK>;
+
+  // An unbatched stream needs no batch shape; a batched one must be given its
+  // shape, so omitting it is a compile error rather than an empty batch.
   ChannelizePolyStream(const FilterOp &filter,
                              const ChannelizePolyStreamParams &params, Exec exec)
+    requires (BATCH_RANK == 0)
+      : ChannelizePolyStream(filter, params, exec, batch_shape_type{}) {}
+
+  ChannelizePolyStream(const FilterOp &filter,
+                             const ChannelizePolyStreamParams &params, Exec exec,
+                             const batch_shape_type &batch_shape)
       : M_(params.num_channels), D_(params.decimation_factor),
-        exec_(exec)
+        exec_(exec), batch_shape_(batch_shape)
   {
     static_assert(is_cuda_executor_v<Exec> || is_host_executor_v<Exec>,
         "ChannelizePolyStream supports CUDA and host executors");
     static_assert(FilterOp::Rank() == 1, "ChannelizePolyStream supports 1D filters");
+    detail::ValidateStreamBatchShape<BATCH_RANK>(batch_shape_,
+        "ChannelizePolyStream: each batch extent must be positive");
     if (M_ <= 0 || D_ <= 0) {
       MATX_THROW(matxInvalidParameter,
           "ChannelizePolyStream: num_channels and decimation_factor must be positive");
@@ -128,12 +160,13 @@ public:
     // device memory; host executors get system-allocated memory.
     history_len_ = H_ + lcm_ - 1;
     const index_t alloc_half = cuda::std::max(history_len_, index_t(1));
+    // Batched streams get one retain row each: [batch..., 2 * alloc_half].
+    const auto retain_shape = detail::StreamBufferShape<BATCH_RANK>(batch_shape_, 2 * alloc_half);
     if constexpr (is_cuda_executor_v<Exec>) {
-      make_tensor(retain_buf_, {2 * alloc_half}, MATX_ASYNC_DEVICE_MEMORY,
-                  exec_.getStream());
+      make_tensor(retain_buf_, retain_shape, MATX_ASYNC_DEVICE_MEMORY, exec_.getStream());
       make_tensor(filter_, {H_ + 1}, MATX_ASYNC_DEVICE_MEMORY, exec_.getStream());
     } else {
-      make_tensor(retain_buf_, {2 * alloc_half}, MATX_HOST_MALLOC_MEMORY);
+      make_tensor(retain_buf_, retain_shape, MATX_HOST_MALLOC_MEMORY);
       make_tensor(filter_, {H_ + 1}, MATX_HOST_MALLOC_MEMORY);
     }
     // Materialize the filter once. The assignment runs the full operator
@@ -191,14 +224,24 @@ public:
   }
 
   /**
+   * @brief Shape of the batch dimensions given at construction.
+   *
+   * Empty for an unbatched stream. Segments passed to feed() and outputs passed
+   * to feed()/flush() carry these leading dimensions.
+   *
+   * @return Batch shape
+   */
+  const batch_shape_type &batch_shape() const { return batch_shape_; }
+
+  /**
    * @brief Restart the stream for a new input signal.
    *
    * Drops all retained history and clears the end-of-stream state set by
-   * flush().
+   * flush(). A batched object restarts every stream of its batch.
    */
   void reset()
   {
-    (retain_buf_ = zeros<InType>({retain_buf_.Size(0)})).run(exec_);
+    (retain_buf_ = zeros<InType>(retain_buf_.Shape())).run(exec_);
     retain_len_ = 0;
     retain_buf_ind_ = 0;
     flushed_ = false;
@@ -210,34 +253,43 @@ public:
    *
    * Emits every not-yet-emitted block whose decimation_factor input samples
    * have fully arrived. The per-call count varies with the segment size (it can
-   * be zero). Blocks are written to the leading rows of `out`; the return value
-   * is the number of blocks written. Consume `slice(out, {0, 0}, {count, M})`
-   * (the produced rows) before reusing `out`. Runs asynchronously on the
-   * object's executor. Throws matxInvalidParameter if called after flush(). Use
-   * reset() to start a new stream.
+   * be zero). Blocks are written to the leading rows of `out`, and the return
+   * value is the number of blocks written. Consume the produced rows,
+   * `slice(out, {0, 0}, {count, M})`, before reusing `out`. For a batched object
+   * with a batch of B streams, the produced rows are
+   * `slice(out, {0, 0, 0}, {B, count, M})`.
    *
-   * @tparam InOp 1D input operator type (deduced)
-   * @tparam OutTensor 2D output tensor type (deduced)
-   * @param new_samples New signal samples (1D, non-empty). Any MatX operator
-   *   is accepted and its lifecycle is run each call. A transform-valued
-   *   segment (e.g. ifft(...)) therefore works but allocates and evaluates a
-   *   per-call temporary; for hot streaming loops prefer a directly-evaluable
-   *   segment (a tensor, view, or generator) or materialize once and reuse.
-   * @param out Output buffer shaped [>= max_output(input_segment_size), num_channels];
-   *   throws matxInvalidSize on a channel-count mismatch or if the row count
-   *   is smaller than the produced block count
-   * @return Number of blocks (rows) written to the front of `out` (may be 0). A
-   *   zero-length slice is not valid, so create and use
-   *   `slice(out, {0, 0}, {count, num_channels})` only when count > 0.
+   * Runs asynchronously on the object's executor. Throws matxInvalidParameter
+   * if called after flush(). Use reset() to start a new stream.
+   *
+   * @tparam InOp Input operator type (deduced)
+   * @tparam OutTensor Output tensor type (deduced)
+   * @param new_samples New signal samples (non-empty), 1D or, for a batched
+   *   object, [batch..., n] with the construction batch shape. Any MatX
+   *   operator is accepted and its lifecycle is run each call. A
+   *   transform-valued segment (e.g. ifft(...)) therefore works but allocates
+   *   and evaluates a per-call temporary; for hot streaming loops prefer a
+   *   directly-evaluable segment (a tensor, view, or generator) or materialize
+   *   once and reuse.
+   * @param out Output buffer shaped [>= max_output(input_segment_size), num_channels],
+   *   or [batch..., >= max_output(input_segment_size), num_channels] for a
+   *   batched object; throws matxInvalidSize on a channel-count or batch-shape
+   *   mismatch or if the row count is smaller than the produced block count
+   * @return Number of blocks (rows) written to the front of `out`, which may
+   *   be 0. A zero-length slice is not valid, so slice out the produced rows
+   *   only when count > 0.
    */
   template <typename InOp, typename OutTensor>
   index_t feed(const InOp &new_samples, OutTensor &out)
   {
-    static_assert(InOp::Rank() == 1, "ChannelizePolyStream::feed expects a 1D segment");
+    static_assert(InOp::Rank() == RANK,
+        "ChannelizePolyStream::feed expects a 1D segment, or [batch..., n] for a batched stream");
     static_assert(cuda::std::is_same_v<typename InOp::value_type, InType>,
         "ChannelizePolyStream::feed: input operator value_type must match the stream's "
         "InType (wrap the input in an explicit cast operator to convert)");
-    static_assert(OutTensor::Rank() == 2, "ChannelizePolyStream::feed expects a 2D [blocks, M] output");
+    static_assert(OutTensor::Rank() == OUT_RANK,
+        "ChannelizePolyStream::feed expects a 2D [blocks, M] output, or [batch..., blocks, M] "
+        "for a batched stream");
     static_assert(is_tensor_v<OutTensor>,
         "ChannelizePolyStream::feed: output must be a tensor or tensor view (writable, "
         "storage-backed); a transform or expression operator cannot be an output");
@@ -245,7 +297,11 @@ public:
       MATX_THROW(matxInvalidParameter,
           "ChannelizePolyStream::feed: stream already flushed; call reset() first");
     }
-    const index_t nl = new_samples.Size(InOp::Rank() - 1);
+    detail::CheckStreamBatchShape<BATCH_RANK>(new_samples, batch_shape_,
+        "ChannelizePolyStream::feed: segment batch dimensions must match the stream's batch shape");
+    detail::CheckStreamBatchShape<BATCH_RANK>(out, batch_shape_,
+        "ChannelizePolyStream::feed: output batch dimensions must match the stream's batch shape");
+    const index_t nl = new_samples.Size(RANK - 1);
     MATX_ASSERT_STR(nl > 0, matxInvalidSize, "ChannelizePolyStream::feed: empty segment");
 
     const index_t buf_len = retain_len_ + nl;
@@ -259,14 +315,7 @@ public:
     // allocated or filled. Output/retain slices are taken only when their length
     // is > 0, since MatX tensors cannot represent a zero-length slice.
     const auto plan = channelize_plan(buf_len, /*is_flush=*/false);
-    if (out.Size(1) != M_) {
-      MATX_THROW(matxInvalidSize,
-          "ChannelizePolyStream: output channel dimension must equal num_channels");
-    }
-    if (out.Size(0) < plan.cnt) {
-      MATX_THROW(matxInvalidSize,
-          "ChannelizePolyStream: output buffer smaller than the produced block count");
-    }
+    check_output(out, plan.cnt);
 
     // Materialize the segment for the two reads below (the internal channelize
     // and the retain-buffer update). The guard runs PreRun now and the matching
@@ -283,8 +332,8 @@ public:
     if (retain_len_ == 0) {
       if (plan.cnt > 0) { channelize_exec(new_samples, plan.lo, plan.cnt, out); }
       if (retain_len_next > 0) {
-        auto next_retain = slice(retain_buf_, {nxt}, {nxt + retain_len_next});
-        auto new_tail = slice(new_samples, {nl - retain_len_next}, {nl});
+        auto next_retain = detail::SliceLastDim(retain_buf_, nxt, nxt + retain_len_next);
+        auto new_tail = detail::SliceLastDim(new_samples, nl - retain_len_next, nl);
         auto retain_copy = (next_retain = new_tail);
         exec_.Exec(retain_copy);
       }
@@ -295,9 +344,9 @@ public:
             [&](const auto &in) { channelize_exec(in, plan.lo, plan.cnt, out); });
       }
       if (retain_len_next > 0) {
-        auto buf = concat(0, retain, new_samples);
-        auto next_retain = slice(retain_buf_, {nxt}, {nxt + retain_len_next});
-        auto buf_tail = slice(buf, {buf_len - retain_len_next}, {buf_len});
+        auto buf = concat(RANK - 1, retain, new_samples);
+        auto next_retain = detail::SliceLastDim(retain_buf_, nxt, nxt + retain_len_next);
+        auto buf_tail = detail::SliceLastDim(buf, buf_len - retain_len_next, buf_len);
         auto retain_copy = (next_retain = buf_tail);
         exec_.Exec(retain_copy);
       }
@@ -320,23 +369,29 @@ public:
    * block and ends the stream. Subsequent calls return 0, and feed() throws
    * until reset() starts a new stream. A flush() that throws (for example, an
    * undersized or mis-shaped output buffer) does not end the stream and can be
-   * retried. Runs asynchronously on the object's executor.
+   * retried. Runs asynchronously on the object's executor. A batched object
+   * flushes every stream of its batch.
    *
-   * @tparam OutTensor 2D output tensor type (deduced)
-   * @param out Output buffer shaped [>= max_output(input_segment_size), num_channels];
-   *   throws matxInvalidSize on a channel-count mismatch or if the row count
-   *   is smaller than the produced block count
-   * @return Number of blocks (rows) written to the front of `out` (may be 0). A
-   *   zero-length slice is not valid, so create and use
-   *   `slice(out, {0, 0}, {count, num_channels})` only when count > 0.
+   * @tparam OutTensor Output tensor type (deduced)
+   * @param out Output buffer shaped [>= max_output(input_segment_size), num_channels],
+   *   or [batch..., >= max_output(input_segment_size), num_channels] for a
+   *   batched object; throws matxInvalidSize on a channel-count or batch-shape
+   *   mismatch or if the row count is smaller than the produced block count
+   * @return Number of blocks (rows) written to the front of `out`, which may
+   *   be 0. A zero-length slice is not valid, so slice out the produced rows
+   *   (as for feed()) only when count > 0.
    */
   template <typename OutTensor>
   index_t flush(OutTensor &out)
   {
-    static_assert(OutTensor::Rank() == 2, "ChannelizePolyStream::flush expects a 2D [blocks, M] output");
+    static_assert(OutTensor::Rank() == OUT_RANK,
+        "ChannelizePolyStream::flush expects a 2D [blocks, M] output, or [batch..., blocks, M] "
+        "for a batched stream");
     static_assert(is_tensor_v<OutTensor>,
         "ChannelizePolyStream::flush: output must be a tensor or tensor view (writable, "
         "storage-backed); a transform or expression operator cannot be an output");
+    detail::CheckStreamBatchShape<BATCH_RANK>(out, batch_shape_,
+        "ChannelizePolyStream::flush: output batch dimensions must match the stream's batch shape");
     if (flushed_ || retain_len_ == 0) {
       flushed_ = true;
       return index_t(0);
@@ -346,14 +401,7 @@ public:
     // end-of-stream so a failed flush() (e.g. an undersized or mis-shaped
     // buffer) can be retried.
     const auto plan = channelize_plan(retain_len_, /*is_flush=*/true);
-    if (out.Size(1) != M_) {
-      MATX_THROW(matxInvalidSize,
-          "ChannelizePolyStream: output channel dimension must equal num_channels");
-    }
-    if (out.Size(0) < plan.cnt) {
-      MATX_THROW(matxInvalidSize,
-          "ChannelizePolyStream: output buffer smaller than the produced block count");
-    }
+    check_output(out, plan.cnt);
     if (plan.cnt > 0) { channelize_exec(cur_retain(), plan.lo, plan.cnt, out); }
     flushed_ = true;
     return plan.cnt;
@@ -370,12 +418,27 @@ private:
     return (r < 0) ? (r + m) : r;
   }
 
-  // View of the active retain half:
+  // View of the active retain half (of every batch row):
   // [retain_buf_ind_*history_len_, retain_buf_ind_*history_len_ + retain_len_).
   auto cur_retain() const
   {
     const index_t base = retain_buf_ind_ * history_len_;
-    return slice(retain_buf_, {base}, {base + retain_len_});
+    return detail::SliceLastDim(retain_buf_, base, base + retain_len_);
+  }
+
+  // Throws matxInvalidSize unless out is [..., >= cnt, num_channels] (its batch
+  // dimensions are checked separately).
+  template <typename OutTensor>
+  void check_output(const OutTensor &out, index_t cnt) const
+  {
+    if (out.Size(OUT_RANK - 1) != M_) {
+      MATX_THROW(matxInvalidSize,
+          "ChannelizePolyStream: output channel dimension must equal num_channels");
+    }
+    if (out.Size(OUT_RANK - 2) < cnt) {
+      MATX_THROW(matxInvalidSize,
+          "ChannelizePolyStream: output buffer smaller than the produced block count");
+    }
   }
 
   // Compute the block window this call owns (start block lo and count cnt)
@@ -394,14 +457,16 @@ private:
   }
 
   // Run a windowed one-shot channelize over `buf`, writing blocks [lo, lo+cnt)
-  // of the full grid into the first cnt rows of `out`. `out` must already be
+  // of the full grid into the first cnt rows of `out` (of each batch entry: the
+  // channelizer batches over the leading dimensions). `out` must already be
   // validated for shape and count (see channelize_plan); cnt must be > 0.
   template <typename BufOp, typename OutTensor>
   void channelize_exec(const BufOp &buf, index_t lo, index_t cnt, OutTensor &out)
   {
     using out_value_t = typename OutTensor::value_type;
     using accum_t = typename inner_op_type_t<out_value_t>::type;
-    auto os = slice(out, {0, 0}, {cnt, M_});
+    // Rows [0, cnt) of the block dimension, all channels (validated == M).
+    auto os = detail::SliceDim(out, OUT_RANK - 2, 0, cnt);
     // filter_ is the materialized filter tensor owned by the object.
     // AccumType is real (the output's inner type), promoted to complex
     // internally as needed.
@@ -421,7 +486,9 @@ private:
   index_t H_;             // history = L - 1
   index_t lcm_;           // lcm(M, D): buffer-start alignment
   index_t history_len_;   // max retain length == per-half retain capacity
-  matx::tensor_t<InType, 1> retain_buf_; // one alloc, two ping-pong halves
+  batch_shape_type batch_shape_; // leading dims of segments, outputs, and the retain
+  // One alloc, two ping-pong halves along the last dim (one row per batch stream)
+  matx::tensor_t<InType, RANK> retain_buf_;
   index_t retain_len_ = 0;         // current retained length (encodes phase alignment)
   int retain_buf_ind_ = 0; // active ping-pong half of retain_buf_ (0 or 1)
   bool flushed_ = false;   // end-of-stream reached; cleared by reset()
@@ -475,6 +542,61 @@ auto make_channelize_poly_stream(const FilterOp &filter,
                                  Exec exec = {})
 {
   return ChannelizePolyStream<InType, FilterOp, Exec>(filter, params, exec);
+}
+
+/**
+ * @brief Create a batched streaming polyphase channelizer object.
+ *
+ * Same as the unbatched make_channelize_poly_stream(), but the object
+ * channelizes a batch of independent streams (for example, several antennas),
+ * each with the same filter, num_channels, and decimation_factor.
+ * Segments passed to @ref matx::ChannelizePolyStream::feed "feed()" are shaped
+ * [batch_shape..., n] and outputs [batch_shape..., >= max_output(n),
+ * num_channels]; every stream of the batch receives n new samples per call,
+ * and each call returns one block count that applies to every stream. Each
+ * call runs one batched channelize_poly over the whole batch rather than one
+ * per stream, and the streamed result of each batch entry equals a one-shot
+ * `channelize_poly` over that entry's concatenated signal. The retain buffer
+ * holds one history row per stream.
+ *
+ * @tparam InType Sample type of the input streams (as in make_tensor<T>)
+ * @tparam FilterOp Type of the filter operator (deduced)
+ * @tparam BATCH_RANK Number of batch dimensions (deduced from batch_shape)
+ * @tparam Exec Executor type (CUDA or host; deduced from exec)
+ * @param filter FIR prototype filter (1D, length >= 1), shared by every
+ *   stream; see the unbatched overload
+ * @param params Stream parameters; see ChannelizePolyStreamParams
+ * @param batch_shape Extents of the leading batch dimensions (each positive)
+ * @param exec Executor bound to this stream's lifetime; see the unbatched
+ *   overload. Unlike there, it is required: a braced third argument without
+ *   it, such as `{0}`, selects the unbatched overload and constructs its
+ *   executor.
+ * @return A batched streaming object with the same interface as the unbatched
+ *   object
+ */
+template <typename InType, typename FilterOp, int BATCH_RANK, typename Exec = cudaExecutor>
+auto make_channelize_poly_stream(const FilterOp &filter,
+                                 const ChannelizePolyStreamParams &params,
+                                 const index_t (&batch_shape)[BATCH_RANK],
+                                 Exec exec)
+{
+  return ChannelizePolyStream<InType, FilterOp, Exec, BATCH_RANK>(
+      filter, params, exec, detail::to_array(batch_shape));
+}
+
+/**
+ * @brief Create a batched streaming polyphase channelizer object, with the
+ * batch shape given as a cuda::std::array; otherwise the same as the overload
+ * taking a braced list.
+ */
+template <typename InType, typename FilterOp, size_t BATCH_RANK, typename Exec = cudaExecutor>
+auto make_channelize_poly_stream(const FilterOp &filter,
+                                 const ChannelizePolyStreamParams &params,
+                                 const cuda::std::array<index_t, BATCH_RANK> &batch_shape,
+                                 Exec exec = {})
+{
+  return ChannelizePolyStream<InType, FilterOp, Exec, static_cast<int>(BATCH_RANK)>(
+      filter, params, exec, batch_shape);
 }
 
 } // namespace matx

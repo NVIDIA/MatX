@@ -17,6 +17,7 @@ namespace as its API is subject to change.
 .. doxygenstruct:: matx::PropSarBpPixelZIsFixed
 .. doxygenstruct:: matx::SarBpParams
    :members:
+.. doxygenfunction:: matx::SarBpUsesPhaseLUT
 
 TaylorFast Range Approximation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -371,6 +372,98 @@ For shorter stand-off ranges, larger image tiles, or geometries where the look d
 a thread block, the third-order term becomes more important. The third-order
 property uses a separate kernel instantiation, which avoids a run-time order
 dispatch inside the backprojection kernel.
+
+``TaylorFast`` also requires that, for every pulse, each pixel lie within
+:math:`2^{22}` (4,194,304) range bins of its thread block's reference pixel.
+Pixels beyond that limit are backprojected from the wrong range bins without
+an error, although the reads stay within the range profile. The limit is far
+larger than the local offsets for which the approximation is accurate: with
+0.1 m range bins, it corresponds to more than 400 km of range within one
+thread block.
+
+TaylorFast Phase Synthesis
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each backprojected sample is multiplied by the phase factor
+:math:`e^{i\phi}` with :math:`\phi = \alpha (b - b_{\mathrm{offset}})`, where
+:math:`\alpha = 4 \pi f_c \Delta r / c` is the phase advance per range bin and
+:math:`b` is the sample's range-bin coordinate. The full angle spans many
+revolutions, so it cannot be formed directly in single precision. The other
+reduced-precision compute types gather the integer-bin phase from a
+precomputed lookup table (the ``PhaseLUTOptimization`` feature). ``TaylorFast``
+instead synthesizes the phase from quantities it already has, and so ignores
+the feature.
+
+``TaylorFast`` splits each pixel's bin as :math:`b = J + n + w`, where
+:math:`J` is the per-pulse integer bin of the thread block's reference pixel,
+:math:`n` is the pixel's integer offset from it, and :math:`w` is the
+interpolation weight. Then
+
+.. math::
+
+   \phi = \alpha (J - b_{\mathrm{offset}}) + \alpha n + \alpha w,
+
+and each term may be reduced modulo :math:`2\pi` independently.
+
+- With :math:`\alpha / 2\pi = h + \rho_{\mathrm{frac}}` revolutions per bin and
+  :math:`h` an integer, only :math:`\rho_{\mathrm{frac}}` matters for an
+  integer number of bins. It is quantized once on the host as the fixed-point
+  fractions :math:`Q` (32 bits) and :math:`Q_{64}` (64 bits), in which one
+  revolution is :math:`2^{32}` and :math:`2^{64}`, respectively.
+- The reference term :math:`\alpha (J - b_{\mathrm{offset}})` is formed once per
+  pulse per thread block as the ``uint64_t`` product
+  :math:`Q_{64} (J - b_{\mathrm{offset}})`, whose upper 32 bits give a 32-bit
+  binary angle in which one revolution is :math:`2^{32}` ticks. Truncating
+  rather than rounding to ticks costs at most one tick
+  (:math:`1.5 \times 10^{-9}` rad).
+- The integer-bin phase is the ``uint32_t`` product :math:`Q n`. Rounding
+  :math:`\rho_{\mathrm{frac}}` to :math:`Q` leaves at most half a tick of error
+  per bin, so this term's error grows with :math:`|n|`, up to
+  :math:`|n| \pi / 2^{32}` rad (about :math:`10^{-6}` rad for
+  :math:`|n| \approx 1300`).
+- In both products, unsigned wraparound performs the reduction modulo one
+  revolution exactly, including for negative offsets.
+- The reference ticks and :math:`Q n` are added as integers, converted to
+  the units of the fast sine/cosine intrinsic (revolutions or radians; see
+  :ref:`sar_bp_fast_sincos`), and the fractional-bin term :math:`\alpha w`
+  is added in single precision, in the same units, before the sine/cosine
+  evaluation. In revolutions, the conversion rounds to the nearest
+  :math:`2^{-23}` revolution and contributes at most :math:`2^{-24}`
+  revolution (:math:`3.7 \times 10^{-7}` rad) of phase error. The addition
+  of :math:`\alpha w` contributes at most
+  :math:`2^{-24} (2 + |\alpha w| / 2\pi)` revolution, which grows with
+  :math:`|\alpha w|`.
+
+The same :math:`n` and :math:`w` select and weight the two range-profile
+samples used for linear interpolation. ``TaylorFast`` therefore reads no
+lookup table, allocates no workspace for one, and needs no complex multiply to
+apply the integer-bin phase.
+
+.. _sar_bp_fast_sincos:
+
+Fast Sine/Cosine and CUDA Toolkit Version
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The single-precision phase evaluations (the per-sample fractional-bin phase
+increment applied with ``PhaseLUTOptimization`` in the ``Float``, ``Mixed``,
+and ``FloatFloat`` compute types, and the synthesized phase in ``TaylorFast``)
+use a fast hardware sine/cosine approximation. Which intrinsic is used depends
+on the CUDA toolkit:
+
+- With CUDA 13.5 or later, MatX forms these phases in revolutions and uses
+  ``__sincos2pif``. This saves one multiply per pixel per pulse compared with
+  ``__sincosf``, which scales its radian argument by :math:`1/2\pi` before
+  the hardware evaluation.
+- With earlier toolkits, MatX forms the phases in radians and uses
+  ``__sincosf``.
+
+The two paths have the same magnitude error, but the revolution path avoids
+the rounding of the :math:`1/2\pi` prescale. This rounding dominates the phase
+error when the argument spans many revolutions, as the fractional-bin term
+does at X band. Images formed by these compute types are therefore slightly
+more accurate, and not bit-identical, when built with CUDA 13.5 or later. The
+``Double`` compute type and the direct (non-LUT) phase paths use full-accuracy
+sine/cosine and are unaffected.
 
 Pixel Height (Z) Assumptions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

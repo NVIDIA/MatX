@@ -111,7 +111,8 @@ namespace matx
         template <typename CapType, typename... Is>
         __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const 
         {
-          return op_.template operator()<CapType>(indices...);
+          // op_ is mutable for PreRun/PostRun, but evaluation must use read access.
+          return cuda::std::as_const(op_).template operator()<CapType>(indices...);
         }
 
         template <typename... Is>

@@ -25,6 +25,34 @@ are not valid, so check ``count > 0`` before creating and using the slice.
 This pattern prevents any dynamic memory allocation for the outputs during the streaming operation.
 See ``examples/streaming.cu`` for complete programs.
 
+Batching
+--------
+
+Every streaming object can run a batch of independent streams, for
+example one resampler per receiver channel. Pass the batch shape to the factory
+after the parameters, e.g. ``make_resample_poly_stream<float>(h, {.up = 3, .down = 2}, {B}, exec)``.
+Segments and outputs then carry the batch dimensions first and time last:
+``feed()`` takes a ``[batch..., n]`` segment and writes ``[batch..., count]``
+outputs (``[batch..., count, num_channels]`` for the channelizer). Every stream
+of the batch shares the filter and receives the same number of new samples per
+call, so each call returns one count that applies to every stream, and
+``reset()`` and ``flush()`` act on the whole batch. Each call runs a single
+batched transform over all streams rather than one per stream, and each batch
+row of the concatenated output equals the one-shot transform over that row's
+signal, under the same conditions as for an unbatched object (for
+:ref:`make_conv1d_stream <make_conv1d_stream_func>`, a signal at least as long
+as the filter unless the mode is FULL). The retained history holds one row per
+stream. The batch shape is fixed at construction and every extent must be
+positive. A segment or output buffer whose batch dimensions differ from the
+stream's is rejected with ``matxInvalidSize`` before any work is queued.
+
+The fast two-segment read of ``[history | segment]`` on CUDA executors applies
+to batched segments that are tensor views with a unit stride in time. Other
+segments (e.g. strided views or computed operators such as ``remap`` of a
+subset of rows) are read through ``concat``. They give the same results but
+can be significantly slower per sample, so in a hot loop it may be faster to
+gather such rows into a contiguous tensor first and feed that.
+
 .. toctree::
    :maxdepth: 1
    :glob:

@@ -35,6 +35,7 @@
 #include "test_types.h"
 #include "utilities.h"
 #include "gtest/gtest.h"
+#include <cfenv>
 #include <type_traits>
 #include <random>
 
@@ -346,6 +347,85 @@ TYPED_TEST(ReductionTestsFloatNonComplex, Softmax)
   // example-end softmax-test-2
 
   MATX_TEST_ASSERT_COMPARE(pb, t3_out, "t3_sm_axis2", 0.01);
+
+  MATX_EXIT_HANDLER();
+}
+
+// softmax over a leading dimension. The input is not square, so the per-column
+// maximum cannot line up with the wrong axis by accident.
+TEST(ReductionTests, SoftmaxDim0)
+{
+  MATX_ENTER_HANDLER();
+  cudaExecutor exec{};
+
+  auto in = make_tensor<float>({3, 2});
+  in.SetVals({{0, 1}, {3, 0}, {1, 5}});
+  auto out = make_tensor<float>({3, 2});
+  (out = softmax(in, {0})).run(exec);
+  exec.sync();
+
+  // scipy.special.softmax(in, axis=0)
+  const float expected[3][2] = {{0.042010f, 0.017868f}, {0.843795f, 0.006573f}, {0.114195f, 0.975559f}};
+  for (index_t r = 0; r < 3; r++) {
+    for (index_t c = 0; c < 2; c++) {
+      ASSERT_NEAR(out(r, c), expected[r][c], 1e-5) << "at " << r << ", " << c;
+    }
+  }
+
+  MATX_EXIT_HANDLER();
+}
+
+// softmax over two axes of a rank-3 tensor. The axes must give the same result in either order.
+TEST(ReductionTests, SoftmaxMultiAxis)
+{
+  MATX_ENTER_HANDLER();
+  cudaExecutor exec{};
+
+  auto in = make_tensor<float>({2, 3, 4});
+  for (index_t i = 0; i < 2; i++) {
+    for (index_t j = 0; j < 3; j++) {
+      for (index_t k = 0; k < 4; k++) {
+        in(i, j, k) = static_cast<float>((i * 7 + j * 5 + k * 3) % 11) * 0.25f;
+      }
+    }
+  }
+
+  // Reference: for each j, softmax over the 2 x 4 values in(:, j, :)
+  float expected[2][3][4];
+  for (index_t j = 0; j < 3; j++) {
+    float mx = in(0, j, 0);
+    for (index_t i = 0; i < 2; i++) {
+      for (index_t k = 0; k < 4; k++) {
+        mx = std::max(mx, in(i, j, k));
+      }
+    }
+    float sum = 0;
+    for (index_t i = 0; i < 2; i++) {
+      for (index_t k = 0; k < 4; k++) {
+        sum += std::exp(in(i, j, k) - mx);
+      }
+    }
+    for (index_t i = 0; i < 2; i++) {
+      for (index_t k = 0; k < 4; k++) {
+        expected[i][j][k] = std::exp(in(i, j, k) - mx) / sum;
+      }
+    }
+  }
+
+  auto out02 = make_tensor<float>({2, 3, 4});
+  auto out20 = make_tensor<float>({2, 3, 4});
+  (out02 = softmax(in, {0, 2})).run(exec);
+  (out20 = softmax(in, {2, 0})).run(exec);
+  exec.sync();
+
+  for (index_t i = 0; i < 2; i++) {
+    for (index_t j = 0; j < 3; j++) {
+      for (index_t k = 0; k < 4; k++) {
+        ASSERT_NEAR(out02(i, j, k), expected[i][j][k], 1e-5) << "{0, 2} at " << i << ", " << j << ", " << k;
+        ASSERT_NEAR(out20(i, j, k), expected[i][j][k], 1e-5) << "{2, 0} at " << i << ", " << j << ", " << k;
+      }
+    }
+  }
 
   MATX_EXIT_HANDLER();
 }
@@ -987,8 +1067,40 @@ TYPED_TEST(ReductionTestsFloatNonComplexNonHalfAllExecs, PercentileMethodsAndBou
     expect_percentile(25, PercentileMethod::WEIBULL, 5.0);
     expect_percentile(25, PercentileMethod::MEDIAN_UNBIASED, 6.6666666667);
     expect_percentile(25, PercentileMethod::NORMAL_UNBIASED, 6.875);
-    expect_percentile(25, PercentileMethod::MIDPOINT, 15.0);
+    expect_percentile(25, PercentileMethod::MIDPOINT, 10.0);
     expect_percentile(25, PercentileMethod::NEAREST, 10.0);
+
+    // Expected values from numpy.percentile. Upper percentiles of the HAZEN, WEIBULL,
+    // MEDIAN_UNBIASED, NORMAL_UNBIASED and MIDPOINT methods have an index at or past
+    // the last element and must clamp to it.
+    expect_percentile(10, PercentileMethod::MIDPOINT, 5.0);
+    expect_percentile(80, PercentileMethod::MIDPOINT, 35.0);
+    expect_percentile(10, PercentileMethod::WEIBULL, 0.0);
+    expect_percentile(90, PercentileMethod::WEIBULL, 40.0);
+    expect_percentile(95, PercentileMethod::HAZEN, 40.0);
+    expect_percentile(90, PercentileMethod::MEDIAN_UNBIASED, 40.0);
+    expect_percentile(90, PercentileMethod::NORMAL_UNBIASED, 40.0);
+
+    auto t1_4 = make_tensor<TestType>({4});
+    t1_4.SetVals({1, 2, 3, 4});
+    (t0 = percentile(t1_4, 50, PercentileMethod::MIDPOINT)).run(exec);
+    exec.sync();
+    EXPECT_TRUE(MatXUtils::MatXTypeCompare(t0(), static_cast<TestType>(2.5), 0.01));
+
+    // Ties in NEAREST round to the even index
+    auto t1_6 = make_tensor<TestType>({6});
+    t1_6.SetVals({0, 10, 20, 30, 40, 50});
+    (t0 = percentile(t1_6, 50, PercentileMethod::NEAREST)).run(exec);
+    exec.sync();
+    EXPECT_TRUE(MatXUtils::MatXTypeCompare(t0(), static_cast<TestType>(20.0), 0.01));
+
+    auto t1_1 = make_tensor<TestType>({1});
+    t1_1.SetVals({7});
+    for (auto method : {PercentileMethod::LINEAR, PercentileMethod::WEIBULL, PercentileMethod::MIDPOINT}) {
+      (t0 = percentile(t1_1, 50, method)).run(exec);
+      exec.sync();
+      EXPECT_TRUE(MatXUtils::MatXTypeCompare(t0(), static_cast<TestType>(7.0), 0.01));
+    }
 
 #ifndef NDEBUG
     EXPECT_THROW({ detail::percentile_impl(t0, t1, 50, static_cast<PercentileMethod>(99), exec); },
@@ -996,6 +1108,39 @@ TYPED_TEST(ReductionTestsFloatNonComplexNonHalfAllExecs, PercentileMethodsAndBou
 #endif
   }
 
+  MATX_EXIT_HANDLER();
+}
+
+TYPED_TEST(ReductionTestsFloatNonComplexNonHalfAllExecs, PercentileNearestRoundingModes)
+{
+  using TestType = cuda::std::tuple_element_t<0, TypeParam>;
+  using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
+  ExecType exec{};
+
+  MATX_ENTER_HANDLER();
+  {
+    auto input = make_tensor<TestType>({6});
+    auto output = make_tensor<TestType>({});
+    input.SetVals({0, 10, 20, 30, 40, 50});
+
+    struct RestoreRoundingMode {
+      int original = std::fegetround();
+      ~RestoreRoundingMode() { std::fesetround(original); }
+    } restore;
+    ASSERT_NE(restore.original, -1);
+
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+      ASSERT_EQ(std::fesetround(mode), 0);
+      for (auto [q, expected] : {cuda::std::pair{10, 0}, cuda::std::pair{25, 10},
+                                 cuda::std::pair{30, 20}, cuda::std::pair{35, 20},
+                                 cuda::std::pair{50, 20}, cuda::std::pair{70, 40}}) {
+        (output = percentile(input, static_cast<unsigned char>(q), PercentileMethod::NEAREST)).run(exec);
+        exec.sync();
+        EXPECT_EQ(output(), static_cast<TestType>(expected));
+        EXPECT_EQ(std::fegetround(), mode);
+      }
+    }
+  }
   MATX_EXIT_HANDLER();
 }
 

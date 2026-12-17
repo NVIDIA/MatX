@@ -69,12 +69,15 @@ struct accessor_offset_type<Op, true> {
 template <typename Op>
 using accessor_offset_type_t = typename accessor_offset_type<Op>::type;
 
-// 1D operators that read as two unit-stride segments in separate allocations,
-// head followed by tail (the streaming objects' SplitUnitStride1DOp). Such an
-// operator provides split_head(), split_tail() and split_head_len(): indices
-// in [0, split_head_len()) read split_head(), the rest read split_tail() at
-// idx - split_head_len(). There is no single base pointer, so TensorAccessor
-// still reads it through its own operator(). Transforms use the trait to:
+// Operators that read as two unit-stride segments in separate allocations,
+// head followed by tail along the last dimension (the streaming objects'
+// SplitUnitStrideOp). Such an operator provides split_head_len(): indices in
+// [0, split_head_len()) read the head, the rest read the tail at
+// idx - split_head_len(). A 1D operator's segments are split_head() and
+// split_tail(); a batched (rank > 1) operator's are per batch row,
+// split_head_row(b) and split_tail_row(b) for the row's batch indices b.
+// There is no single base pointer, so TensorAccessor still reads it through
+// its own operator(). Transforms use the trait to:
 //  - let it join an IsUnitStride launch, so it doesn't force the other
 //    operands onto the strided path (its UNIT_STRIDE_LAST capability is the
 //    default true), and
@@ -97,23 +100,37 @@ inline constexpr bool is_split_unit_stride_input_v =
 // read through input_acc. UseSegments = false also reads through input_acc:
 // the second copy of the loop costs registers, and whether that outweighs the
 // per-element select depends on the kernel and element size, so callers decide.
+//
+// For a batched split input (rank > 1), input_acc must be the input's accessor
+// with every batch dimension bound (bind_first_n<Rank - 1>, as the kernels
+// already do for batched inputs); its bound indices select the batch row whose
+// segments are read.
 template <bool UseSegments = true, typename InType, typename InAcc, typename IdxT, typename Fir>
 __MATX_DEVICE__ __MATX_INLINE__ auto WithInputRangeReader(const InType &input, const InAcc &input_acc,
                                                        IdxT lo, IdxT hi, Fir &&fir)
 {
   if constexpr (UseSegments && is_split_unit_stride_input_v<InType>) {
-    // The segment path indexes the op directly, without input_acc's batch
-    // binding, which is only correct for a 1D input.
-    static_assert(InType::Rank() == 1,
-                  "WithInputRangeReader: two-segment split inputs must be 1D");
     const IdxT head_len = static_cast<IdxT>(input.split_head_len());
     const typename InType::value_type *seg = nullptr;
     IdxT shift = 0;
-    if (lo >= head_len) {
-      seg = input.split_tail();
-      shift = head_len;
-    } else if (hi < head_len) {
-      seg = input.split_head();
+    if constexpr (InType::Rank() == 1) {
+      if (lo >= head_len) {
+        seg = input.split_tail();
+        shift = head_len;
+      } else if (hi < head_len) {
+        seg = input.split_head();
+      }
+    } else {
+      static_assert(InAcc::Rank == 1 && InAcc::OriginalRank == InType::Rank(),
+                    "WithInputRangeReader: a batched split input needs an accessor with "
+                    "every batch dimension bound");
+      const index_t *batch = input_acc.bound_indices();
+      if (lo >= head_len) {
+        seg = input.split_tail_row(batch);
+        shift = head_len;
+      } else if (hi < head_len) {
+        seg = input.split_head_row(batch);
+      }
     }
     if (seg != nullptr) {
       return fir([seg](IdxT i) { return seg[i]; }, shift);
@@ -149,6 +166,10 @@ struct BoundAccessor;
 // precomputes a shifted base pointer so the bound dims cost nothing at
 // access time; on the slow path it captures the bound indices and forwards
 // them to op(leading..., is...).
+//
+// outer_stride(d) and at_offset(offset) expose the fast path's strides and
+// linear element access to callers that maintain their own offsets. They are
+// only available when FastPath is true.
 // ----------------------------------------------------------------------------
 // IdxT selects the width of the offset arithmetic. It defaults to the tensor's stride_type, or offset_t for other operators.
 // Callers that have already proven every index the kernel forms fits in 32 bits
@@ -218,6 +239,17 @@ struct TensorAccessor {
         return BoundAccessor<Op, IsUnitStride, sizeof...(Leading), IdxT>(
             *this, static_cast<index_t>(leading)...);
     }
+
+    // Fast path only: Stride(d) of an outer dimension d in [0, Rank - 1), and
+    // the element at a linear offset from the data pointer. Together they let
+    // a caller carry part of an offset across iterations, for example a row
+    // offset advanced by outer_stride(0) per row, instead of re-forming it
+    // through operator() for each access.
+    __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__
+    IdxT outer_stride(int d) const requires (FastPath && NumOuter > 0) { return outer_strides_[d]; }
+
+    __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__
+    decltype(auto) at_offset(IdxT offset) const requires FastPath { return data_[offset]; }
 };
 
 // ----------------------------------------------------------------------------
@@ -321,11 +353,27 @@ struct BoundAccessor {
         }
     }
 
+    // The bound leading indices, in dimension order. Readers of operators
+    // without a single base pointer (e.g. a batched two-segment split input in
+    // WithInputRangeReader) use them to locate the bound row.
+    __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__
+    const index_t *bound_indices() const { return bound_idxs_; }
+
 private:
+    // The bound indices are index_t, but kernels may index the remaining dims
+    // with a narrower type (e.g. int32_t when sizes fit). Computed operators
+    // get every index as index_t so they see one index type (as ConcatOp
+    // does), since some deduce a single element type from their index pack.
+    // Tensor views and the split stream buffer accept mixed index types and
+    // keep the caller's narrower index, so they get the indices unchanged.
     template <size_t... BoundIs, typename... NewIs>
     __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__
     decltype(auto) slow_forward(cuda::std::index_sequence<BoundIs...>, NewIs... new_is) const {
-        return op_(bound_idxs_[BoundIs]..., new_is...);
+        if constexpr (is_tensor_view_v<Op> || is_split_unit_stride_input_v<Op>) {
+            return op_(bound_idxs_[BoundIs]..., new_is...);
+        } else {
+            return op_(bound_idxs_[BoundIs]..., static_cast<index_t>(new_is)...);
+        }
     }
 };
 

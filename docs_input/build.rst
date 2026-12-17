@@ -3,10 +3,9 @@
 Build Integration
 =================
 
-As MatX is a header-only library, using it in your own projects is as simple as including only the core ``matx.h`` file. 
-The ``matx.h`` include file gives full functionality of all MatX features, without requiring additional includes or API 
-dependencies that the user must navigate. All classes required to use the MatX API is available from the ``matx.h`` include;
-This includes arithmetic expressions, and all libraries included with CUDA (cuFFT, cuBLAS, CUB, cuSolver, cuRAND). 
+MatX is a header-only library. Include ``matx.h`` for the full API, including arithmetic expressions and CUDA-backed transforms.
+For tensor creation and unary or binary elementwise operations without the broader operator and transform headers, include
+``matx/core/matx_tensor.h`` instead. The system requirements below still apply.
 Optional features of MatX that require downloading separate libraries use additional include files to
 be explicit about their requirements.
 
@@ -83,7 +82,7 @@ Optional Third-party Dependencies
 - `pybind11 <https://github.com/pybind/pybind11>`_ 3.0.3+ (Required for file I/O and some unit tests)
 - `nvbench <https://github.com/NVIDIA/nvbench>`_ tag ``python-0.2.0`` / commit dc59f98 (Required to run benchmarks)
 - `cutensor <https://developer.nvidia.com/cutensor>`_ 2.3.1.0+ (Required when using `einsum`)
-- `cutensornet <https://docs.nvidia.com/cuda/cuquantum/cutensornet>`_ 25.09.1.12+ (Required when using `einsum`)
+- `cutensornet <https://docs.nvidia.com/cuda/cuquantum/latest/cutensornet/>`_ 25.09.1.12+ (Required when using `einsum`)
 - `cuDSS <https://developer.nvidia.com/cudss>`_ 0.7.0.20+ (Required when using `solve` on sparse matrices)
 
 Host (CPU) Support
@@ -92,6 +91,8 @@ Host support is provided by the C++ standard library and different CPU math libr
 be used for FFT, BLAS, and LAPACK support on ARM. Other supported libraries include FFTW_ for FFT support, OpenBLAS_ or BLIS_
 for BLAS support, and OpenBLAS for LAPACK support. BLAS enables matrix and vector product functions like ``matmul``, ``outer``,
 and ``matvec``. LAPACK enables all matrix decomposition/factorization functions like ``chol``, ``qr``, ``svd``, and others.
+Without LAPACK support (NVPL, or OpenBLAS built with LAPACK), these functions throw ``matxInvalidExecutor`` when run
+on a host executor, in every build type.
 
 Below are the CMake options to enable each library:
 

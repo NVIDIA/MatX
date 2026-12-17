@@ -97,6 +97,9 @@
 #include <cuda/std/complex>
 #include <cuda/cmath>
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -106,6 +109,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -114,6 +118,15 @@
 using namespace matx;
 
 using complex_t = cuda::std::complex<float>;
+
+// Number of device buffers for each host-to-device upload. Two slots let the
+// upload of pulse block k+1 run on a copy stream while block k is processed.
+static constexpr int NUM_UPLOAD_SLOTS = 2;
+// The pipeline prefetches one block ahead, so slots beyond two would never be
+// used. One slot disables prefetching (each block is uploaded just before it
+// is processed).
+static_assert(NUM_UPLOAD_SLOTS == 1 || NUM_UPLOAD_SLOTS == 2,
+              "NUM_UPLOAD_SLOTS must be 1 (no prefetch) or 2 (one-block prefetch)");
 
 enum class BlockSizeMode {
   Auto,
@@ -143,6 +156,24 @@ static bool parse_index_arg(const std::string &arg, index_t &value, index_t min_
   const auto *end = arg.data() + arg.size();
   const auto [ptr, ec] = std::from_chars(begin, end, parsed);
   if (arg.empty() || ec != std::errc{} || ptr != end || parsed < min_value) {
+    return false;
+  }
+
+  value = parsed;
+  return true;
+}
+
+// Uses strtod rather than std::from_chars, whose floating-point overloads are
+// missing from some C++20 standard libraries.
+static bool parse_double_arg(const std::string &arg, double &value)
+{
+  if (arg.empty() || std::isspace(static_cast<unsigned char>(arg.front()))) {
+    return false;
+  }
+  char *end = nullptr;
+  errno = 0;
+  const double parsed = std::strtod(arg.c_str(), &end);
+  if (errno == ERANGE || end != arg.c_str() + arg.size()) {
     return false;
   }
 
@@ -193,7 +224,9 @@ static bool parse_image_tiles_arg(const std::string &arg, ImageTilesSelection &s
 
 static size_t get_phase_lut_bytes(index_t range_bins, const SarBpParams &params)
 {
-  if (!has_feature(params.features, SarBpFeature::PhaseLUTOptimization)) {
+  // Reserve L2 for a table only when sar_bp builds one. TaylorFast synthesizes
+  // its phase and builds none, whether or not the feature is set.
+  if (!SarBpUsesPhaseLUT(params)) {
     return 0;
   }
 
@@ -239,6 +272,9 @@ static double estimate_max_image_range_span(const double3 *positions,
   return max_range_span;
 }
 
+// Window applied to the FX samples during range compression.
+enum class RangeWindow { None, Hamming, Taylor };
+
 // Aggregate of non-tensor state needed by run_bp_device(). Kept separate from
 // the tensor and host-buffer parameters because most members are scalar
 // configuration values whose call-site reads cleanly as a brace-initializer.
@@ -258,12 +294,14 @@ struct BpRunCtx {
   index_t image_tiles;
   bool is_fx_domain;
   bool is_int16_mode;
-  bool apply_window;
+  RangeWindow window;
+  matx::TaylorWindowParams taylor_params;  // used when window == Taylor
   bool apply_bulk_mocomp;
   bool taylor_fast_add_third_order;
   SarBpPixelZMode pixel_z_mode;  // compile-time pixel-z assumption to apply
   int sgn;
   bool do_warmup;
+  bool overlap_transfers;  // overlap H2D/D2H copies with GPU work
   std::string output_file;
   std::string gold_file;
   std::string cmap_file;
@@ -411,11 +449,26 @@ static int run_validation(const ImageTensor &image, const BpRunCtx &ctx)
 // output file). Templated on the platform-positions and range-to-mcp
 // tensor types so callers can pass either tensor<double3> / tensor<double>
 // or tensor<fltflt> / tensor<fltflt> (rank-2 / rank-1 for the fltflt path).
+//
+// Transfer overlap (enabled unless --no-overlap is given):
+//   * H2D: every buffer written by a host-to-device copy is double-buffered
+//     (NUM_UPLOAD_SLOTS). The upload of pulse block k+1 is issued on a separate
+//     copy stream and runs while block k is range compressed and backprojected
+//     on the compute stream. Events order the streams: the compute stream waits
+//     for a slot's upload to finish, and the next upload into that slot waits
+//     for the backprojection that last read it.
+//   * D2H: the image accumulates over every pulse block, so it can only be
+//     read back once the final block has been backprojected into it. During
+//     the final block, each image tile is copied back on a second copy stream
+//     as soon as its sar_bp launch completes, while the remaining tiles are
+//     still being backprojected. Only the last tile's copy is exposed, so an
+//     untiled (1 x 1) image gets no D2H overlap.
 template <typename PosTensor, typename RtmTensor, typename VoxLocOp>
-static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
+static int run_bp_device(std::array<PosTensor, NUM_UPLOAD_SLOTS> &blk_positions,
+                         std::array<RtmTensor, NUM_UPLOAD_SLOTS> &blk_rtm,
                          const VoxLocOp &voxel_locations, const BpRunCtx &ctx)
 {
-  using PosT = typename cuda::std::decay_t<decltype(blk_positions)>::value_type;
+  using PosT = typename PosTensor::value_type;
   constexpr bool pos_is_fltflt = cuda::std::is_same_v<PosT, matx::fltflt>;
 
   // The host position buffer contains fltflt-encoded bytes for the FloatFloat
@@ -428,104 +481,264 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
                 "fltflt must match double byte size for the in-place conversion to work");
 
   // Slice helper: 2D for fltflt path (shape [npulses, 3]) vs 1D for double3.
-  auto pos_slice = [&](index_t npulses) {
+  auto pos_slice = [&](int slot, index_t npulses) {
     if constexpr (pos_is_fltflt) {
-      return matx::slice(blk_positions, {0, 0}, {npulses, 3});
+      return matx::slice(blk_positions[slot], {0, 0}, {npulses, 3});
     } else {
-      return matx::slice(blk_positions, {0},    {npulses});
+      return matx::slice(blk_positions[slot], {0},    {npulses});
     }
   };
-
-  auto upload_positions = [&](auto &cur_positions, index_t p0, index_t npulses) {
-    MATX_CUDA_CHECK(cudaMemcpyAsync(
-        cur_positions.Data(),
-        reinterpret_cast<const uint8_t *>(ctx.h_positions) + p0 * sizeof(double3),
-        static_cast<size_t>(npulses) * sizeof(double3),
-        cudaMemcpyHostToDevice, ctx.stream));
+  auto rtm_slice = [&](int slot, index_t npulses) {
+    return matx::slice(blk_rtm[slot], {0}, {npulses});
   };
 
-  // Pre-allocate GPU block buffers (sized for largest block)
-  auto blk_profiles = make_tensor<complex_t>({ctx.block_size, ctx.output_range_bins}, matx::MATX_DEVICE_MEMORY);
-  tensor_t<complex_t, 2> blk_compressed;
-  tensor_t<complex_t, 2> blk_fx;
+  // Number of upload slots actually used. A second slot only helps when the
+  // next block can be uploaded while the current one is processed, which
+  // requires overlap and more than one block. With a single slot, each block
+  // is uploaded just before it is processed (no prefetch).
+  const int num_upload_slots = ctx.overlap_transfers
+      ? static_cast<int>(std::min<index_t>(NUM_UPLOAD_SLOTS, ctx.num_blocks))
+      : 1;
+
+  // Pre-allocate GPU block buffers (sized for largest block). Buffers that are
+  // the destination of a host-to-device copy get one copy per upload slot;
+  // buffers that are only produced and consumed on the compute stream need one.
+  // For buffers that may have either count, the count chosen here is the only
+  // place that decision is made: every access goes through *_buf(slot), which
+  // maps the slot onto an allocated buffer with slot % count.
+  //
+  // Range profiles are uploaded directly for pre-compressed input, but are
+  // produced on the compute stream by range compression for FX-domain input.
+  const int num_profile_bufs = ctx.is_fx_domain ? 1 : num_upload_slots;
+  std::array<tensor_t<complex_t, 2>, NUM_UPLOAD_SLOTS> blk_profiles;
+  for (int s = 0; s < num_profile_bufs; s++) {
+    make_tensor(blk_profiles[s], {ctx.block_size, ctx.output_range_bins},
+                matx::MATX_DEVICE_MEMORY);
+  }
+  auto profiles_buf = [&](int slot) -> tensor_t<complex_t, 2> & {
+    return blk_profiles[slot % num_profile_bufs];
+  };
+  auto profiles_slice = [&](int slot, index_t npulses) {
+    return matx::slice(profiles_buf(slot), {0, 0}, {npulses, ctx.output_range_bins});
+  };
+
+  // Range compression of FX-domain input is
+  //
+  //   profiles = fftshift(FFT(pad(ifftshift(window * fx))))
+  //
+  // and is implemented with no separate data-movement passes:
+  //
+  //   - The FX samples are written straight into the FFT input buffer at their
+  //     ifftshifted positions. The zero padding between the two halves is never
+  //     written by the per-block work, and the out-of-place FFT does not
+  //     overwrite its input, so the buffer is zeroed once here.
+  //   - The output fftshift is folded into a per-sample weight. Rotating the
+  //     FFT output by h = floor(N/2) bins equals modulating its input by
+  //     exp(sgn * j*2*pi*p*h/N) at FFT input index p, where N = fft_size and the
+  //     transform's exponent sign is -sgn. FX sample n lands at
+  //     p = (n - ifft_shift) mod N, so the weight depends only on n. For even
+  //     N it is exactly (-1)^p.
+  //   - The inverse FFT's 1/N normalization is folded into the same weight, and
+  //     the inverse FFT is run unnormalized. For power-of-two N the scale is an
+  //     exact power of two.
+  //   - The window is multiplied into the weight as well, so the per-block
+  //     work is a single weighted, scattered write followed by the FFT.
+  //
+  // complex<float> FX samples are uploaded directly in complex64 mode. In
+  // int16 mode they are converted on the fly while being written into the FFT
+  // input, and blk_fx is only needed as the bulk mocomp output.
+  tensor_t<complex_t, 2> blk_padded_fx;
+  tensor_t<complex_t, 1> fx_weights;
+  std::array<tensor_t<complex_t, 2>, NUM_UPLOAD_SLOTS> blk_fx;
+  const int num_fx_bufs = ctx.is_int16_mode ? 1 : num_upload_slots;
   if (ctx.is_fx_domain) {
     make_tensor(
-        blk_compressed, {ctx.block_size, ctx.fft_size},
+        blk_padded_fx, {ctx.block_size, ctx.fft_size},
         matx::MATX_DEVICE_MEMORY);
-    make_tensor(
-        blk_fx, {ctx.block_size, ctx.num_samples_raw},
-        matx::MATX_DEVICE_MEMORY);
+    (blk_padded_fx = matx::zeros<complex_t>({ctx.block_size, ctx.fft_size})).run(ctx.exec);
+
+    if (!ctx.is_int16_mode || ctx.apply_bulk_mocomp) {
+      for (int s = 0; s < num_fx_bufs; s++) {
+        make_tensor(
+            blk_fx[s], {ctx.block_size, ctx.num_samples_raw},
+            matx::MATX_DEVICE_MEMORY);
+      }
+    }
+
+    // fftshift modulation. The phase index is computed in 64-bit integer
+    // arithmetic so that p * rotation cannot overflow when index_t is 32 bits,
+    // and so that the even-N case (and quarter turns) are exact. Each weight,
+    // including the 1/N scale and the window, is formed in double and rounded
+    // to float once. main() rejects headers whose sgn is not -1 or +1.
+    const int64_t n_fft = static_cast<int64_t>(ctx.fft_size);
+    const int64_t rotation = n_fft / 2;
+    const int64_t shift = static_cast<int64_t>(ctx.ifft_shift);
+    const double sgn = (ctx.sgn == -1) ? -1.0 : 1.0;
+    const double scale = (ctx.sgn == -1) ? 1.0 / static_cast<double>(n_fft) : 1.0;
+    using complex_double_t = cuda::std::complex<double>;
+    std::vector<complex_double_t> h_weights(static_cast<size_t>(ctx.num_samples_raw));
+    for (int64_t n = 0; n < static_cast<int64_t>(ctx.num_samples_raw); n++) {
+      const int64_t p = ((n - shift) % n_fft + n_fft) % n_fft;
+      const int64_t r = (p * rotation) % n_fft;
+      double w_re;
+      double w_im;
+      if (r == 0) {
+        w_re = 1.0;
+        w_im = 0.0;
+      } else if (2 * r == n_fft) {
+        w_re = -1.0;
+        w_im = 0.0;
+      } else if (4 * r == n_fft) {
+        w_re = 0.0;
+        w_im = sgn;
+      } else if (4 * r == 3 * n_fft) {
+        w_re = 0.0;
+        w_im = -sgn;
+      } else {
+        const double phase = sgn * 2.0 * std::numbers::pi *
+                             static_cast<double>(r) / static_cast<double>(n_fft);
+        w_re = std::cos(phase);
+        w_im = std::sin(phase);
+      }
+      h_weights[static_cast<size_t>(n)] = complex_double_t(w_re * scale, w_im * scale);
+    }
+    auto weights_d = make_tensor<complex_double_t>({ctx.num_samples_raw}, matx::MATX_DEVICE_MEMORY);
+    MATX_CUDA_CHECK(cudaMemcpyAsync(
+        weights_d.Data(), h_weights.data(), h_weights.size() * sizeof(complex_double_t),
+        cudaMemcpyHostToDevice, ctx.stream));
+    // Fold in the window, evaluated in double. Bulk mocomp is a per-sample
+    // phase multiply, so the window commutes with it and is applied here in
+    // every mode.
+    using WindowShape = cuda::std::array<index_t, 1>;
+    if (ctx.window == RangeWindow::Hamming) {
+      (weights_d = weights_d * matx::hamming<0, WindowShape, double>({ctx.num_samples_raw}))
+          .run(ctx.exec);
+    } else if (ctx.window == RangeWindow::Taylor) {
+      (weights_d = weights_d * matx::taylor<0, double>({ctx.num_samples_raw}, ctx.taylor_params))
+          .run(ctx.exec);
+    }
+    make_tensor(fx_weights, {ctx.num_samples_raw}, matx::MATX_DEVICE_MEMORY);
+    (fx_weights = matx::as_complex_float(weights_d)).run(ctx.exec);
+    // h_weights is a pageable host buffer, and weights_d is a temporary; both
+    // go out of scope.
+    ctx.exec.sync();
   }
+  auto fx_buf = [&](int slot) -> tensor_t<complex_t, 2> & {
+    return blk_fx[slot % num_fx_bufs];
+  };
+  auto fx_slice = [&](int slot, index_t npulses) {
+    return matx::slice(fx_buf(slot), {0, 0}, {npulses, ctx.num_samples_raw});
+  };
 
   // int16 interleaved I/Q samples and per-pulse scale (int16 mode only)
-  tensor_t<int16_t, 2> blk_fx_i16;
-  tensor_t<float, 1> blk_ampsf;
+  std::array<tensor_t<int16_t, 2>, NUM_UPLOAD_SLOTS> blk_fx_i16;
+  std::array<tensor_t<float, 1>, NUM_UPLOAD_SLOTS> blk_ampsf;
   if (ctx.is_int16_mode && ctx.is_fx_domain) {
-    make_tensor(
-        blk_fx_i16, {ctx.block_size, ctx.num_samples_raw * 2},
-        matx::MATX_DEVICE_MEMORY);
-    make_tensor(
-        blk_ampsf, {ctx.block_size},
-        matx::MATX_DEVICE_MEMORY);
-  }
-
-  // Only FloatFloat with bulk mocomp needs double RTM staging.
-  tensor_t<double, 1> blk_bulk_mocomp_rtm;
-  if constexpr (pos_is_fltflt) {
-    if (ctx.apply_bulk_mocomp) {
+    for (int s = 0; s < num_upload_slots; s++) {
       make_tensor(
-          blk_bulk_mocomp_rtm, {ctx.block_size},
+          blk_fx_i16[s], {ctx.block_size, ctx.num_samples_raw * 2},
+          matx::MATX_DEVICE_MEMORY);
+      make_tensor(
+          blk_ampsf[s], {ctx.block_size},
           matx::MATX_DEVICE_MEMORY);
     }
   }
 
-  auto upload_rtm = [&](auto &cur_rtm, index_t p0, index_t npulses) {
-    void *destination = cur_rtm.Data();
-    if constexpr (pos_is_fltflt) {
-      if (ctx.apply_bulk_mocomp) {
-        destination = blk_bulk_mocomp_rtm.Data();
+  // Only FloatFloat with bulk mocomp needs double RTM staging.
+  std::array<tensor_t<double, 1>, NUM_UPLOAD_SLOTS> blk_bulk_mocomp_rtm;
+  if constexpr (pos_is_fltflt) {
+    if (ctx.apply_bulk_mocomp) {
+      for (int s = 0; s < num_upload_slots; s++) {
+        make_tensor(
+            blk_bulk_mocomp_rtm[s], {ctx.block_size},
+            matx::MATX_DEVICE_MEMORY);
       }
     }
-    MATX_CUDA_CHECK(cudaMemcpyAsync(
-        destination,
-        reinterpret_cast<const uint8_t *>(ctx.h_range_to_mcp) +
-            p0 * sizeof(double),
-        static_cast<size_t>(npulses) * sizeof(double),
-        cudaMemcpyHostToDevice, ctx.stream));
+  }
+
+  // int16 -> float, scaled by AmpSF and combined to complex<float>. Returns a
+  // lazy expression; nothing is materialized.
+  auto int16_samples = [&](int slot, index_t npulses) {
+    auto cur_fx_i16 = matx::slice(blk_fx_i16[slot], {0, 0}, {npulses, ctx.num_samples_raw * 2});
+    auto cur_ampsf = matx::slice(blk_ampsf[slot], {0}, {npulses});
+    // Strided views: even indices = I, odd indices = Q
+    auto i_vals = matx::slice(cur_fx_i16, {0, 0},
+                              {npulses, ctx.num_samples_raw * 2}, {1, 2});
+    auto q_vals = matx::slice(cur_fx_i16, {0, 1},
+                              {npulses, ctx.num_samples_raw * 2}, {1, 2});
+    // Broadcast ampsf across range samples
+    auto ampsf_b = matx::clone<2>(cur_ampsf, {matxKeepDim, ctx.num_samples_raw});
+    return matx::as_complex_float(
+        matx::as_float(i_vals) * ampsf_b,
+        matx::as_float(q_vals) * ampsf_b);
   };
 
-  const bool window_in_conversion =
-      ctx.is_int16_mode && ctx.apply_window && !ctx.apply_bulk_mocomp;
-
-  auto apply_fx_preprocessing = [&](auto &cur_fx, auto &cur_rtm, index_t npulses, bool window_already_applied) {
-    if (!ctx.apply_bulk_mocomp) {
-      if (ctx.apply_window && !window_already_applied) {
-        (cur_fx = cur_fx * matx::hamming<1>({npulses, ctx.num_samples_raw})).run(ctx.exec);
-        MATX_CUDA_CHECK(cudaGetLastError());
-      }
-      return;
-    }
-
-    auto run_mocomp = [&](const auto &fx_input, const auto &mocomp_rtm) {
-      (cur_fx = matx::experimental::sar_bulk_mocomp(fx_input, mocomp_rtm, ctx.bulk_mocomp_params)).run(ctx.exec);
+  // Bulk motion compensation, in place on cur_fx. The window is applied
+  // afterwards with the fftshift weights.
+  auto run_bulk_mocomp = [&](auto &cur_fx, auto &cur_rtm, int slot, index_t npulses) {
+    auto run_mocomp = [&](const auto &mocomp_rtm) {
+      (cur_fx = matx::experimental::sar_bulk_mocomp(
+           cur_fx, mocomp_rtm, ctx.bulk_mocomp_params)).run(ctx.exec);
     };
 
     if constexpr (pos_is_fltflt) {
       auto cur_bulk_mocomp_rtm = matx::slice(
-          blk_bulk_mocomp_rtm, {0}, {npulses});
-      if (ctx.apply_window && !window_already_applied) {
-        run_mocomp(cur_fx * matx::hamming<1>({npulses, ctx.num_samples_raw}), cur_bulk_mocomp_rtm);
-      } else {
-        run_mocomp(cur_fx, cur_bulk_mocomp_rtm);
-      }
+          blk_bulk_mocomp_rtm[slot], {0}, {npulses});
+      run_mocomp(cur_bulk_mocomp_rtm);
       (cur_rtm = matx::as_type<matx::fltflt>(cur_bulk_mocomp_rtm))
           .run(ctx.exec);
     } else {
-      if (ctx.apply_window && !window_already_applied) {
-        run_mocomp(cur_fx * matx::hamming<1>({npulses, ctx.num_samples_raw}), cur_rtm);
-      } else {
-        run_mocomp(cur_fx, cur_rtm);
+      run_mocomp(cur_rtm);
+    }
+  };
+
+  // Write weighted FX samples into the FFT input at their ifftshifted
+  // positions: samples [s, M) go to columns [0, M - s) and samples [0, s) go
+  // to columns [N - s, N). The zero padding in between is left untouched.
+  auto write_padded_fx = [&](auto &cur_padded, const auto &samples, index_t npulses) {
+    const index_t m = ctx.num_samples_raw;
+    const index_t s = ctx.ifft_shift;
+    const index_t n_fft = ctx.fft_size;
+    auto weighted = samples * matx::clone<2>(fx_weights, {npulses, matxKeepDim});
+    (matx::slice(cur_padded, {0, 0}, {npulses, m - s}) =
+         matx::slice(weighted, {0, s}, {npulses, m})).run(ctx.exec);
+    if (s > 0) {
+      (matx::slice(cur_padded, {0, n_fft - s}, {npulses, n_fft}) =
+           matx::slice(weighted, {0, 0}, {npulses, s})).run(ctx.exec);
+    }
+  };
+
+  // FX-domain range compression of one block into cur_profiles. The mocomp
+  // events, when given, bracket the bulk mocomp work for timing.
+  auto range_compress = [&](auto &cur_profiles, auto &cur_rtm, int slot, index_t npulses,
+                            cudaEvent_t mocomp_start, cudaEvent_t mocomp_stop) {
+    auto cur_padded = matx::slice(blk_padded_fx, {0, 0}, {npulses, ctx.fft_size});
+
+    if (ctx.apply_bulk_mocomp) {
+      auto cur_fx = fx_slice(slot, npulses);
+      if (ctx.is_int16_mode) {
+        (cur_fx = int16_samples(slot, npulses)).run(ctx.exec);
       }
+      if (mocomp_start != nullptr) {
+        MATX_CUDA_CHECK(cudaEventRecord(mocomp_start, ctx.stream));
+      }
+      run_bulk_mocomp(cur_fx, cur_rtm, slot, npulses);
+      if (mocomp_stop != nullptr) {
+        MATX_CUDA_CHECK(cudaEventRecord(mocomp_stop, ctx.stream));
+      }
+      write_padded_fx(cur_padded, cur_fx, npulses);
+    } else if (ctx.is_int16_mode) {
+      write_padded_fx(cur_padded, int16_samples(slot, npulses), npulses);
+    } else {
+      write_padded_fx(cur_padded, fx_slice(slot, npulses), npulses);
+    }
+
+    // IFFT (SGN=-1) or FFT (SGN=+1). The result is already fftshifted, and the
+    // inverse FFT's 1/N scale is already applied by the weights.
+    if (ctx.sgn == -1) {
+      (cur_profiles = matx::ifft(cur_padded, 0, matx::FFTNorm::FORWARD)).run(ctx.exec);
+    } else {
+      (cur_profiles = matx::fft(cur_padded)).run(ctx.exec);
     }
   };
 
@@ -533,7 +746,11 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
   auto image = make_tensor<complex_t>({ctx.image_height, ctx.image_width}, matx::MATX_DEVICE_MEMORY);
   (image = matx::zeros<complex_t>({ctx.image_height, ctx.image_width})).run(ctx.exec);
 
-  auto run_bp_tiles = [&](auto &cur_profiles, auto &cur_positions, auto &cur_rtm) {
+  // Backproject one pulse block into the image, one sar_bp launch per image
+  // tile. on_tile_done(y0, y1, x0, x1) is invoked after each tile's launch has
+  // been enqueued on the compute stream.
+  auto run_bp_tiles = [&](auto &cur_profiles, auto &cur_positions, auto &cur_rtm,
+                          auto &&on_tile_done) {
     for (index_t tile_y = 0; tile_y < ctx.image_tiles; tile_y++) {
       const index_t y0 = (ctx.image_height * tile_y) / ctx.image_tiles;
       const index_t y1 = (ctx.image_height * (tile_y + 1)) / ctx.image_tiles;
@@ -565,9 +782,11 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
         } else {
           run_with_z(bp);
         }
+        on_tile_done(y0, y1, x0, x1);
       }
     }
   };
+  auto no_tile_callback = [](index_t, index_t, index_t, index_t) {};
 
   // Warmup: run kernels with correct tensor sizes to initialize FFT plans,
   // load kernels, etc. so that the timed run reflects steady-state performance.
@@ -575,9 +794,10 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
     std::cout << "Warming up kernels..." << std::flush;
 
     auto warmup_block = [&](index_t npulses) {
-      auto cur_profiles  = matx::slice(blk_profiles,  {0, 0}, {npulses, ctx.output_range_bins});
-      auto cur_positions = pos_slice(npulses);
-      auto cur_rtm       = matx::slice(blk_rtm,       {0},    {npulses});
+      constexpr int slot = 0;
+      auto cur_profiles  = profiles_slice(slot, npulses);
+      auto cur_positions = pos_slice(slot, npulses);
+      auto cur_rtm       = rtm_slice(slot, npulses);
 
       (cur_profiles = matx::zeros<complex_t>({npulses, ctx.output_range_bins})).run(ctx.exec);
       // Generic zero-init via cudaMemset -- both layouts are 24 bytes/pulse
@@ -589,51 +809,28 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
       if constexpr (pos_is_fltflt) {
         if (ctx.apply_bulk_mocomp) {
           MATX_CUDA_CHECK(cudaMemsetAsync(
-              blk_bulk_mocomp_rtm.Data(), 0,
+              blk_bulk_mocomp_rtm[slot].Data(), 0,
               static_cast<size_t>(npulses) * sizeof(double), ctx.stream));
         }
       }
       if (ctx.is_fx_domain) {
-        auto cur_fx = matx::slice(blk_fx, {0, 0}, {npulses, ctx.num_samples_raw});
+        // Initialize the uploaded inputs to avoid uninitialized memory reads
+        // in warmup kernels.
         if (ctx.is_int16_mode) {
-          // Warmup int16 -> complex<float> conversion kernel
-          auto cur_fx_i16 = matx::slice(blk_fx_i16, {0, 0}, {npulses, ctx.num_samples_raw * 2});
-          auto cur_ampsf = matx::slice(blk_ampsf, {0}, {npulses});
+          auto cur_fx_i16 = matx::slice(blk_fx_i16[slot], {0, 0}, {npulses, ctx.num_samples_raw * 2});
+          auto cur_ampsf = matx::slice(blk_ampsf[slot], {0}, {npulses});
           (cur_fx_i16 = static_cast<int16_t>(0)).run(ctx.exec);
           (cur_ampsf = 1.0f).run(ctx.exec);
-          auto i_vals = matx::slice(cur_fx_i16, {0, 0},
-                                    {npulses, ctx.num_samples_raw * 2}, {1, 2});
-          auto q_vals = matx::slice(cur_fx_i16, {0, 1},
-                                    {npulses, ctx.num_samples_raw * 2}, {1, 2});
-          auto ampsf_b = matx::clone<2>(cur_ampsf, {matxKeepDim, ctx.num_samples_raw});
-          if (window_in_conversion) {
-            auto win = matx::hamming<1>({npulses, ctx.num_samples_raw});
-            (cur_fx = matx::as_complex_float(
-                matx::as_float(i_vals) * ampsf_b * win,
-                matx::as_float(q_vals) * ampsf_b * win)).run(ctx.exec);
-          } else {
-            (cur_fx = matx::as_complex_float(
-                matx::as_float(i_vals) * ampsf_b,
-                matx::as_float(q_vals) * ampsf_b)).run(ctx.exec);
-          }
         } else {
-          // Initialize cur_fx to avoid uninitialized memory reads in warmup
-          // kernels.
+          auto cur_fx = fx_slice(slot, npulses);
           (cur_fx = matx::zeros<complex_t>(
                {npulses, ctx.num_samples_raw}))
               .run(ctx.exec);
         }
-        apply_fx_preprocessing(cur_fx, cur_rtm, npulses, window_in_conversion);
-        auto cur_compressed = matx::slice(blk_compressed, {0, 0}, {npulses, ctx.fft_size});
-        if (ctx.sgn == -1) {
-          (cur_compressed = matx::ifft(cur_profiles)).run(ctx.exec);
-        } else {
-          (cur_compressed = matx::fft(cur_profiles)).run(ctx.exec);
-        }
-        (cur_profiles = matx::fftshift1D(cur_compressed)).run(ctx.exec);
+        range_compress(cur_profiles, cur_rtm, slot, npulses, nullptr, nullptr);
       }
 
-      run_bp_tiles(cur_profiles, cur_positions, cur_rtm);
+      run_bp_tiles(cur_profiles, cur_positions, cur_rtm, no_tile_callback);
     };
 
     // Warmup with primary block size
@@ -651,12 +848,22 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
     std::cout << " done" << std::endl;
   }
 
-  // Pre-allocate pinned host buffer for image output.
+  // Pre-allocate pinned host buffer for image output. It must be pinned for
+  // the per-tile D2H copies to run asynchronously with the compute stream.
   const size_t num_pixels =
       static_cast<size_t>(ctx.image_height) * static_cast<size_t>(ctx.image_width);
   const size_t image_bytes = num_pixels * sizeof(complex_t);
   complex_t *h_image = nullptr;
   MATX_CUDA_CHECK(cudaHostAlloc(&h_image, image_bytes, cudaHostAllocDefault));
+
+  // Copy streams. Without overlap, all transfers are issued on the compute
+  // stream and therefore serialize with the kernels.
+  cudaStream_t h2d_stream = ctx.stream;
+  cudaStream_t d2h_stream = ctx.stream;
+  if (ctx.overlap_transfers) {
+    MATX_CUDA_CHECK(cudaStreamCreateWithFlags(&h2d_stream, cudaStreamNonBlocking));
+    MATX_CUDA_CHECK(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking));
+  }
 
   std::cout << "Running backprojection (" << ctx.output_range_bins << " range bins, del_r="
             << ctx.del_r << " m)..." << std::endl;
@@ -664,6 +871,19 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
   cudaEvent_t ev_start, ev_stop;
   MATX_CUDA_CHECK(cudaEventCreate(&ev_start));
   MATX_CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+  // Cross-stream synchronization events (no timing needed). A cudaStreamWaitEvent
+  // waits on the most recent record at the time of the call, so each event can
+  // be re-recorded once the corresponding wait has been enqueued.
+  std::array<cudaEvent_t, NUM_UPLOAD_SLOTS> ev_upload_done{};
+  std::array<cudaEvent_t, NUM_UPLOAD_SLOTS> ev_slot_free{};
+  for (int s = 0; s < NUM_UPLOAD_SLOTS; s++) {
+    MATX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_upload_done[s], cudaEventDisableTiming));
+    MATX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_slot_free[s], cudaEventDisableTiming));
+  }
+  cudaEvent_t ev_tile_ready, ev_d2h_done;
+  MATX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_tile_ready, cudaEventDisableTiming));
+  MATX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_d2h_done, cudaEventDisableTiming));
 
   std::vector<cudaEvent_t> ev_bp_start(ctx.num_blocks);
   std::vector<cudaEvent_t> ev_bp_stop(ctx.num_blocks);
@@ -680,128 +900,136 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
     }
   }
 
-  cudaProfilerStart();
-  MATX_CUDA_CHECK(cudaEventRecord(ev_start, ctx.stream));
-
-  for (index_t blk = 0; blk < ctx.num_blocks; blk++) {
+  auto block_pulses = [&](index_t blk) {
     const index_t p0 = blk * ctx.block_size;
-    const index_t p1 = std::min(p0 + ctx.block_size, ctx.num_pulses);
-    const index_t npulses = p1 - p0;
+    return std::min(p0 + ctx.block_size, ctx.num_pulses) - p0;
+  };
 
-    // Views into pre-allocated buffers (handle last block being smaller)
-    auto cur_profiles  = matx::slice(blk_profiles,  {0, 0}, {npulses, ctx.output_range_bins});
-    auto cur_positions = pos_slice(npulses);
-    auto cur_rtm       = matx::slice(blk_rtm,       {0},    {npulses});
+  // Issue all host-to-device copies for one pulse block on the H2D stream.
+  auto upload_block = [&](index_t blk) {
+    const int slot = static_cast<int>(blk % num_upload_slots);
+    const index_t p0 = blk * ctx.block_size;
+    const size_t npulses = static_cast<size_t>(block_pulses(blk));
 
-    // Upload platform positions and range_to_mcp for this block
-    upload_positions(cur_positions, p0, npulses);
-    upload_rtm(cur_rtm, p0, npulses);
-
-    if (ctx.is_fx_domain) {
-      auto cur_fx = matx::slice(blk_fx, {0, 0}, {npulses, ctx.num_samples_raw});
-
-      if (ctx.is_int16_mode) {
-        // Upload int16 I/Q pairs and per-pulse scale
-        auto cur_fx_i16 = matx::slice(blk_fx_i16, {0, 0}, {npulses, ctx.num_samples_raw * 2});
-        auto cur_ampsf = matx::slice(blk_ampsf, {0}, {npulses});
-        MATX_CUDA_CHECK(cudaMemcpyAsync(cur_fx_i16.Data(),
-                        ctx.h_range_profiles_i16 + p0 * ctx.num_samples_raw * 2,
-                        static_cast<size_t>(npulses) * static_cast<size_t>(ctx.num_samples_raw) * 2 * sizeof(int16_t),
-                        cudaMemcpyHostToDevice, ctx.stream));
-        MATX_CUDA_CHECK(cudaMemcpyAsync(cur_ampsf.Data(),
-                        ctx.h_ampsf + p0,
-                        static_cast<size_t>(npulses) * sizeof(float),
-                        cudaMemcpyHostToDevice, ctx.stream));
-
-        // Strided views: even indices = I, odd indices = Q
-        auto i_vals = matx::slice(cur_fx_i16, {0, 0},
-                                  {npulses, ctx.num_samples_raw * 2}, {1, 2});
-        auto q_vals = matx::slice(cur_fx_i16, {0, 1},
-                                  {npulses, ctx.num_samples_raw * 2}, {1, 2});
-        // Broadcast ampsf across range samples
-        auto ampsf_b = matx::clone<2>(cur_ampsf, {matxKeepDim, ctx.num_samples_raw});
-
-        // Convert int16 -> float, scale by AmpSF, combine to complex<float>
-        if (window_in_conversion) {
-          auto win = matx::hamming<1>({npulses, ctx.num_samples_raw});
-          (cur_fx = matx::as_complex_float(
-              matx::as_float(i_vals) * ampsf_b * win,
-              matx::as_float(q_vals) * ampsf_b * win)).run(ctx.exec);
-        } else {
-          (cur_fx = matx::as_complex_float(
-              matx::as_float(i_vals) * ampsf_b,
-              matx::as_float(q_vals) * ampsf_b)).run(ctx.exec);
-        }
-      } else {
-        // Upload complex64 samples directly
-        MATX_CUDA_CHECK(cudaMemcpyAsync(cur_fx.Data(),
-                        ctx.h_range_profiles + p0 * ctx.num_samples_raw,
-                        static_cast<size_t>(npulses) * static_cast<size_t>(ctx.num_samples_raw) * sizeof(complex_t),
-                        cudaMemcpyHostToDevice, ctx.stream));
-      }
-
-      if (ctx.apply_bulk_mocomp) {
-        MATX_CUDA_CHECK(cudaEventRecord(ev_mocomp_start[blk], ctx.stream));
-      }
-      apply_fx_preprocessing(cur_fx, cur_rtm, npulses, window_in_conversion);
-      if (ctx.apply_bulk_mocomp) {
-        MATX_CUDA_CHECK(cudaEventRecord(ev_mocomp_stop[blk], ctx.stream));
-      }
-
-      // Zero only the padding region (middle of each row after ifftshift)
-      const index_t pad_size = ctx.fft_size - ctx.num_samples_raw;
-      if (pad_size > 0) {
-        MATX_CUDA_CHECK(cudaMemset2DAsync(
-            cur_profiles.Data() + (ctx.num_samples_raw - ctx.ifft_shift),
-            static_cast<size_t>(ctx.fft_size) * sizeof(complex_t),
-            0,
-            static_cast<size_t>(pad_size) * sizeof(complex_t),
-            static_cast<size_t>(npulses),
-            ctx.stream));
-      }
-
-      // Second half of spectrum (indices shift..N-1) -> start of padded row
-      MATX_CUDA_CHECK(cudaMemcpy2DAsync(
-          cur_profiles.Data(),
-          static_cast<size_t>(ctx.fft_size) * sizeof(complex_t),
-          cur_fx.Data() + ctx.ifft_shift,
-          static_cast<size_t>(ctx.num_samples_raw) * sizeof(complex_t),
-          static_cast<size_t>(ctx.num_samples_raw - ctx.ifft_shift) * sizeof(complex_t),
-          static_cast<size_t>(npulses),
-          cudaMemcpyDeviceToDevice, ctx.stream));
-
-      // First half of spectrum (indices 0..shift-1) -> end of padded row
-      MATX_CUDA_CHECK(cudaMemcpy2DAsync(
-          cur_profiles.Data() + (ctx.fft_size - ctx.ifft_shift),
-          static_cast<size_t>(ctx.fft_size) * sizeof(complex_t),
-          cur_fx.Data(),
-          static_cast<size_t>(ctx.num_samples_raw) * sizeof(complex_t),
-          static_cast<size_t>(ctx.ifft_shift) * sizeof(complex_t),
-          static_cast<size_t>(npulses),
-          cudaMemcpyDeviceToDevice, ctx.stream));
-
-      // IFFT (SGN=-1) or FFT (SGN=+1) for range compression
-      auto cur_compressed = matx::slice(blk_compressed, {0, 0}, {npulses, ctx.fft_size});
-      if (ctx.sgn == -1) {
-        (cur_compressed = matx::ifft(cur_profiles)).run(ctx.exec);
-      } else {
-        (cur_compressed = matx::fft(cur_profiles)).run(ctx.exec);
-      }
-
-      // fftshift to centre the zero-range bin (write result back to cur_profiles)
-      (cur_profiles = matx::fftshift1D(cur_compressed)).run(ctx.exec);
-    } else {
-      // Pre-compressed: simple copy
-      MATX_CUDA_CHECK(cudaMemcpyAsync(cur_profiles.Data(),
-                      ctx.h_range_profiles + p0 * ctx.num_range_bins,
-                      static_cast<size_t>(npulses) * static_cast<size_t>(ctx.num_range_bins) * sizeof(complex_t),
-                      cudaMemcpyHostToDevice, ctx.stream));
+    // Do not overwrite the slot until the block that last used it has been
+    // backprojected on the compute stream.
+    if (blk >= num_upload_slots) {
+      MATX_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, ev_slot_free[slot], 0));
     }
 
-    // Backprojection - accumulates this block's pulses into image
+    // Platform positions and range_to_mcp
+    MATX_CUDA_CHECK(cudaMemcpyAsync(
+        blk_positions[slot].Data(),
+        reinterpret_cast<const uint8_t *>(ctx.h_positions) + p0 * sizeof(double3),
+        npulses * sizeof(double3), cudaMemcpyHostToDevice, h2d_stream));
+    void *rtm_destination = blk_rtm[slot].Data();
+    if constexpr (pos_is_fltflt) {
+      if (ctx.apply_bulk_mocomp) {
+        rtm_destination = blk_bulk_mocomp_rtm[slot].Data();
+      }
+    }
+    MATX_CUDA_CHECK(cudaMemcpyAsync(
+        rtm_destination,
+        reinterpret_cast<const uint8_t *>(ctx.h_range_to_mcp) + p0 * sizeof(double),
+        npulses * sizeof(double), cudaMemcpyHostToDevice, h2d_stream));
+
+    // Samples
+    const size_t num_samples_raw = static_cast<size_t>(ctx.num_samples_raw);
+    if (ctx.is_fx_domain && ctx.is_int16_mode) {
+      // int16 I/Q pairs and per-pulse scale
+      MATX_CUDA_CHECK(cudaMemcpyAsync(
+          blk_fx_i16[slot].Data(),
+          ctx.h_range_profiles_i16 + p0 * ctx.num_samples_raw * 2,
+          npulses * num_samples_raw * 2 * sizeof(int16_t),
+          cudaMemcpyHostToDevice, h2d_stream));
+      MATX_CUDA_CHECK(cudaMemcpyAsync(
+          blk_ampsf[slot].Data(), ctx.h_ampsf + p0, npulses * sizeof(float),
+          cudaMemcpyHostToDevice, h2d_stream));
+    } else if (ctx.is_fx_domain) {
+      // complex64 FX samples
+      MATX_CUDA_CHECK(cudaMemcpyAsync(
+          fx_buf(slot).Data(),
+          ctx.h_range_profiles + p0 * ctx.num_samples_raw,
+          npulses * num_samples_raw * sizeof(complex_t),
+          cudaMemcpyHostToDevice, h2d_stream));
+    } else {
+      // Pre-compressed range profiles
+      MATX_CUDA_CHECK(cudaMemcpyAsync(
+          profiles_buf(slot).Data(),
+          ctx.h_range_profiles + p0 * ctx.num_range_bins,
+          npulses * static_cast<size_t>(ctx.num_range_bins) * sizeof(complex_t),
+          cudaMemcpyHostToDevice, h2d_stream));
+    }
+
+    MATX_CUDA_CHECK(cudaEventRecord(ev_upload_done[slot], h2d_stream));
+  };
+
+  // Read back one finished image tile on the D2H stream once the compute
+  // stream has finished writing it.
+  auto read_back_tile = [&](index_t y0, index_t y1, index_t x0, index_t x1) {
+    MATX_CUDA_CHECK(cudaEventRecord(ev_tile_ready, ctx.stream));
+    MATX_CUDA_CHECK(cudaStreamWaitEvent(d2h_stream, ev_tile_ready, 0));
+    const size_t row_pitch = static_cast<size_t>(ctx.image_width) * sizeof(complex_t);
+    const size_t offset =
+        static_cast<size_t>(y0) * static_cast<size_t>(ctx.image_width) + static_cast<size_t>(x0);
+    MATX_CUDA_CHECK(cudaMemcpy2DAsync(
+        h_image + offset, row_pitch,
+        image.Data() + offset, row_pitch,
+        static_cast<size_t>(x1 - x0) * sizeof(complex_t),
+        static_cast<size_t>(y1 - y0),
+        cudaMemcpyDeviceToHost, d2h_stream));
+  };
+
+  cudaProfilerStart();
+  MATX_CUDA_CHECK(cudaEventRecord(ev_start, ctx.stream));
+  if (h2d_stream != ctx.stream) {
+    // Keep the first uploads inside the timed region.
+    MATX_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, ev_start, 0));
+  }
+
+  // With two or more slots, prefetch: block k+1 is uploaded into another slot
+  // while block k is processed. With one slot, a prefetch would overwrite the
+  // block about to be processed, so each block is uploaded in its own iteration.
+  const bool prefetch = num_upload_slots > 1;
+  if (prefetch) {
+    upload_block(0);
+  }
+  for (index_t blk = 0; blk < ctx.num_blocks; blk++) {
+    const int slot = static_cast<int>(blk % num_upload_slots);
+    const index_t npulses = block_pulses(blk);
+    const bool is_final_block = (blk == ctx.num_blocks - 1);
+
+    if (!prefetch) {
+      upload_block(blk);
+    } else if (blk + 1 < ctx.num_blocks) {
+      upload_block(blk + 1);
+    }
+    MATX_CUDA_CHECK(cudaStreamWaitEvent(ctx.stream, ev_upload_done[slot], 0));
+
+    // Views into pre-allocated buffers (handle last block being smaller)
+    auto cur_profiles  = profiles_slice(slot, npulses);
+    auto cur_positions = pos_slice(slot, npulses);
+    auto cur_rtm       = rtm_slice(slot, npulses);
+
+    if (ctx.is_fx_domain) {
+      range_compress(cur_profiles, cur_rtm, slot, npulses,
+                     ctx.apply_bulk_mocomp ? ev_mocomp_start[blk] : nullptr,
+                     ctx.apply_bulk_mocomp ? ev_mocomp_stop[blk] : nullptr);
+    }
+
+    // Backprojection - accumulates this block's pulses into image. During the
+    // final block, each finished tile is read back while the remaining tiles
+    // are still being backprojected.
     MATX_CUDA_CHECK(cudaEventRecord(ev_bp_start[blk], ctx.stream));
-    run_bp_tiles(cur_profiles, cur_positions, cur_rtm);
+    if (is_final_block && ctx.overlap_transfers) {
+      run_bp_tiles(cur_profiles, cur_positions, cur_rtm, read_back_tile);
+    } else {
+      run_bp_tiles(cur_profiles, cur_positions, cur_rtm, no_tile_callback);
+    }
     MATX_CUDA_CHECK(cudaEventRecord(ev_bp_stop[blk], ctx.stream));
+
+    // This slot's upload buffers may now be overwritten by a later upload.
+    MATX_CUDA_CHECK(cudaEventRecord(ev_slot_free[slot], ctx.stream));
 
     if (ctx.num_blocks > 1) {
       std::cout << "\r  Block " << (blk + 1) << " / " << ctx.num_blocks << std::flush;
@@ -809,8 +1037,15 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
   }
 
   // Copy result to host buffer (included in timed region)
-  MATX_CUDA_CHECK(cudaMemcpyAsync(h_image, image.Data(), image_bytes,
-             cudaMemcpyDeviceToHost, ctx.stream));
+  if (ctx.overlap_transfers) {
+    // The image was read back tile by tile during the final block; join
+    // the D2H stream so that ev_stop covers the last copy.
+    MATX_CUDA_CHECK(cudaEventRecord(ev_d2h_done, d2h_stream));
+    MATX_CUDA_CHECK(cudaStreamWaitEvent(ctx.stream, ev_d2h_done, 0));
+  } else {
+    MATX_CUDA_CHECK(cudaMemcpyAsync(h_image, image.Data(), image_bytes,
+               cudaMemcpyDeviceToHost, ctx.stream));
+  }
 
   MATX_CUDA_CHECK(cudaEventRecord(ev_stop, ctx.stream));
 
@@ -846,8 +1081,7 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
             << " (num_pixels * num_pulses)" << std::endl;
   if (ctx.apply_bulk_mocomp) {
     std::cout << "Bulk mocomp          : " << mocomp_elapsed_ms / 1000.0f
-              << " s (" << (ctx.apply_window ? "mocomp+window" : "mocomp only")
-              << ") (summed over " << ctx.num_blocks << " block"
+              << " s (summed over " << ctx.num_blocks << " block"
               << (ctx.num_blocks > 1 ? "s" : "") << ")" << std::endl;
   }
   std::cout << "BP kernels only      : " << bp_elapsed_ms / 1000.0f << " s (summed over "
@@ -856,6 +1090,12 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
 
   MATX_CUDA_CHECK(cudaEventDestroy(ev_start));
   MATX_CUDA_CHECK(cudaEventDestroy(ev_stop));
+  for (int s = 0; s < NUM_UPLOAD_SLOTS; s++) {
+    MATX_CUDA_CHECK(cudaEventDestroy(ev_upload_done[s]));
+    MATX_CUDA_CHECK(cudaEventDestroy(ev_slot_free[s]));
+  }
+  MATX_CUDA_CHECK(cudaEventDestroy(ev_tile_ready));
+  MATX_CUDA_CHECK(cudaEventDestroy(ev_d2h_done));
   for (index_t blk = 0; blk < ctx.num_blocks; blk++) {
     MATX_CUDA_CHECK(cudaEventDestroy(ev_bp_start[blk]));
     MATX_CUDA_CHECK(cudaEventDestroy(ev_bp_stop[blk]));
@@ -863,6 +1103,10 @@ static int run_bp_device(PosTensor blk_positions, RtmTensor blk_rtm,
       MATX_CUDA_CHECK(cudaEventDestroy(ev_mocomp_start[blk]));
       MATX_CUDA_CHECK(cudaEventDestroy(ev_mocomp_stop[blk]));
     }
+  }
+  if (ctx.overlap_transfers) {
+    MATX_CUDA_CHECK(cudaStreamDestroy(h2d_stream));
+    MATX_CUDA_CHECK(cudaStreamDestroy(d2h_stream));
   }
 
   // Write raw binary file
@@ -977,7 +1221,9 @@ int main(int argc, char **argv) {
         << "                          reports correlation-map and signal-to-error metrics\n"
         << "  --cmap <file>          Write the correlation map (raw float32) to a file (requires --gold)\n"
         << "  -u, --upsample <N>     Range upsample factor via zero-padding (default: 1)\n"
-        << "  -w, --window <type>    Window for range compression: hamming, none (default: hamming)\n"
+        << "  -w, --window <type>    Window for range compression: hamming, taylor, none (default: hamming)\n"
+        << "  --taylor-nbar <N>      Taylor window nearly constant-level sidelobes, 1-24 (default: 4)\n"
+        << "  --taylor-sll <dB>      Taylor window sidelobe suppression in dB, > 0 (default: 30)\n"
         << "  --bulk-mocomp         Apply bulk motion compensation using per-pulse range_to_mcp\n"
         << "  -b, --block-size <N|0|auto|all>\n"
         << "                          Pulses per block; 0/all use all pulses, auto jointly tunes blocking and tiling for L2 (default: auto)\n"
@@ -985,8 +1231,10 @@ int main(int argc, char **argv) {
         << "  --taylor-fast-third-order\n"
         << "                          Add the third-order term for --precision taylor_fast\n"
         << "  --warmup               Warmup GPU kernels and FFT plans before timed run\n"
+        << "  --no-overlap           Issue all transfers on the compute stream (no H2D/D2H overlap)\n"
         << "  --precision <type>     Compute precision: double, float, fltflt, mixed, taylor_fast (default: taylor_fast)\n"
         << "  --pixel-z <mode>       Compile-time pixel-z assumption: variable, zero, fixed (default: variable)\n"
+        << "  --vox-precision <type> Voxel location precision: double, or float/single (default: double)\n"
         << "  -h, --help             Print this help message and exit\n";
   };
 
@@ -1001,14 +1249,18 @@ int main(int argc, char **argv) {
   std::string cmap_file;
   int upsample_factor = 1;
   std::string window_type = "hamming";
+  matx::TaylorWindowParams taylor_params{};
+  bool taylor_params_given = false;
   std::string block_size_arg = "auto";
   std::string image_tiles_arg = "auto";
   bool do_warmup = false;
+  bool overlap_transfers = true;
   bool apply_bulk_mocomp = false;
   bool taylor_fast_add_third_order = false;
   std::string precision_type = "taylor_fast";
   std::string pixel_z_arg = "variable";
   SarBpPixelZMode pixel_z_mode = SarBpPixelZMode::Variable;
+  std::string vox_precision_arg = "double";
 
   auto needs_value = [&](int i) -> bool {
     if (i + 1 >= argc) {
@@ -1029,6 +1281,22 @@ int main(int argc, char **argv) {
     } else if (std::strcmp(argv[i], "-w") == 0 || std::strcmp(argv[i], "--window") == 0) {
       if (!needs_value(i)) return 1;
       window_type = argv[++i];
+    } else if (std::strcmp(argv[i], "--taylor-nbar") == 0) {
+      if (!needs_value(i)) return 1;
+      if (!parse_index_arg(argv[++i], taylor_params.nbar, 1)) {
+        std::cerr << "ERROR: invalid --taylor-nbar '" << argv[i] << "'" << std::endl;
+        print_usage();
+        return 1;
+      }
+      taylor_params_given = true;
+    } else if (std::strcmp(argv[i], "--taylor-sll") == 0) {
+      if (!needs_value(i)) return 1;
+      if (!parse_double_arg(argv[++i], taylor_params.sll)) {
+        std::cerr << "ERROR: invalid --taylor-sll '" << argv[i] << "'" << std::endl;
+        print_usage();
+        return 1;
+      }
+      taylor_params_given = true;
     } else if (std::strcmp(argv[i], "-o") == 0 || std::strcmp(argv[i], "--output") == 0) {
       if (!needs_value(i)) return 1;
       output_file = argv[++i];
@@ -1046,6 +1314,8 @@ int main(int argc, char **argv) {
       image_tiles_arg = argv[++i];
     } else if (std::strcmp(argv[i], "--warmup") == 0) {
       do_warmup = true;
+    } else if (std::strcmp(argv[i], "--no-overlap") == 0) {
+      overlap_transfers = false;
     } else if (std::strcmp(argv[i], "--bulk-mocomp") == 0) {
       apply_bulk_mocomp = true;
     } else if (std::strcmp(argv[i], "--taylor-fast-third-order") == 0) {
@@ -1056,6 +1326,9 @@ int main(int argc, char **argv) {
     } else if (std::strcmp(argv[i], "--pixel-z") == 0) {
       if (!needs_value(i)) return 1;
       pixel_z_arg = argv[++i];
+    } else if (std::strcmp(argv[i], "--vox-precision") == 0) {
+      if (!needs_value(i)) return 1;
+      vox_precision_arg = argv[++i];
     } else if (argv[i][0] == '-') {
       std::cerr << "ERROR: unknown option '" << argv[i] << "'" << std::endl;
       print_usage();
@@ -1111,6 +1384,48 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  RangeWindow window = RangeWindow::Hamming;
+  if (window_type == "hamming") {
+    window = RangeWindow::Hamming;
+  } else if (window_type == "taylor") {
+    window = RangeWindow::Taylor;
+  } else if (window_type == "none") {
+    window = RangeWindow::None;
+  } else {
+    std::cerr << "ERROR: invalid --window '" << window_type
+              << "' (use hamming, taylor, or none)" << std::endl;
+    print_usage();
+    return 1;
+  }
+  if (taylor_params_given && window != RangeWindow::Taylor) {
+    std::cerr << "ERROR: --taylor-nbar and --taylor-sll require --window taylor" << std::endl;
+    print_usage();
+    return 1;
+  }
+  // 24 is matx::taylor()'s default MaxNbar, the largest nbar it supports.
+  if (taylor_params.nbar < 1 || taylor_params.nbar > 24) {
+    std::cerr << "ERROR: --taylor-nbar must be in [1, 24]" << std::endl;
+    print_usage();
+    return 1;
+  }
+  // matx::taylor() also requires 10^(sll/20) to be finite (sll below about 6165 dB).
+  const double taylor_b = std::pow(10.0, taylor_params.sll / 20.0);
+  if (!(taylor_params.sll > 0.0) || !std::isfinite(taylor_b)) {
+    std::cerr << "ERROR: --taylor-sll must be positive and below about 6165 dB" << std::endl;
+    print_usage();
+    return 1;
+  }
+  if (window == RangeWindow::Taylor) {
+    // A taper that falls off monotonically needs nbar >= 2*A^2 + 0.5.
+    const double taylor_a = std::acosh(taylor_b) / std::numbers::pi;
+    const double min_nbar = 2.0 * taylor_a * taylor_a + 0.5;
+    if (static_cast<double>(taylor_params.nbar) < min_nbar) {
+      std::cerr << "WARNING: --taylor-nbar " << taylor_params.nbar << " is below "
+                << min_nbar << " for --taylor-sll " << taylor_params.sll
+                << " dB; the window will not taper monotonically" << std::endl;
+    }
+  }
+
   if (pixel_z_arg == "variable") {
     pixel_z_mode = SarBpPixelZMode::Variable;
   } else if (pixel_z_arg == "zero") {
@@ -1120,6 +1435,21 @@ int main(int argc, char **argv) {
   } else {
     std::cerr << "ERROR: invalid --pixel-z '" << pixel_z_arg
               << "' (use variable, zero, or fixed)" << std::endl;
+    print_usage();
+    return 1;
+  }
+
+  // Voxel locations default to double, which keeps full precision for scenes
+  // far from the origin; float rounds each coordinate to fp32.
+  bool double_voxels = true;
+  if (vox_precision_arg == "double") {
+    double_voxels = true;
+  } else if (vox_precision_arg == "float" || vox_precision_arg == "single") {
+    double_voxels = false;
+    vox_precision_arg = "float";
+  } else {
+    std::cerr << "ERROR: invalid --vox-precision '" << vox_precision_arg
+              << "' (use double, float, or single)" << std::endl;
     print_usage();
     return 1;
   }
@@ -1154,8 +1484,22 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (sgn != -1 && sgn != 1) {
+    std::cerr << "ERROR: invalid .sarbp sgn: " << sgn << " (must be -1 or +1)" << std::endl;
+    return 1;
+  }
+
   if (!std::isfinite(hdr.del_r) || hdr.del_r <= 0.0) {
     std::cerr << "ERROR: invalid .sarbp del_r: " << hdr.del_r << std::endl;
+    return 1;
+  }
+
+  // FX-domain pulses are stored with num_range_bins samples each, and the
+  // device-side range compression processes num_samples_raw samples per
+  // pulse. The two must match for the per-pulse host offsets to line up.
+  if (is_fx_domain && num_samples_raw != num_range_bins) {
+    std::cerr << "ERROR: FX-domain .sarbp num_samples_raw (" << num_samples_raw
+              << ") must equal num_range_bins (" << num_range_bins << ")" << std::endl;
     return 1;
   }
 
@@ -1349,7 +1693,11 @@ int main(int argc, char **argv) {
     std::cout << "  Upsample factor: " << upsample_factor << std::endl;
     std::cout << "  FFT size       : " << fft_size << std::endl;
     std::cout << "  SGN            : " << sgn << std::endl;
-    std::cout << "  Window         : " << window_type << std::endl;
+    std::cout << "  Window         : " << window_type;
+    if (window == RangeWindow::Taylor) {
+      std::cout << " (nbar=" << taylor_params.nbar << ", sll=" << taylor_params.sll << " dB)";
+    }
+    std::cout << std::endl;
     std::cout << "  Output bins    : " << fft_size << std::endl;
     std::cout << "  del_r          : " << hdr.del_r << " -> " << del_r << " m" << std::endl;
   } else if (upsample_factor > 1) {
@@ -1359,21 +1707,25 @@ int main(int argc, char **argv) {
   // -------------------------------------------------------------------
   // Construct voxel grid
   // -------------------------------------------------------------------
-  auto pix_coords_x = matx::linspace<float>(
-      static_cast<float>(hdr.voxel_start_x),
-      static_cast<float>(voxel_end_x),
-      image_width);
-  auto pix_coords_y = matx::linspace<float>(
-      static_cast<float>(hdr.voxel_start_y),
-      static_cast<float>(voxel_end_y),
-      image_height);
+  // The tag argument selects the coordinate type (--vox-precision).
+  auto make_voxel_locations = [&](auto coord_tag) {
+    using coord_t = decltype(coord_tag);
+    auto pix_coords_x = matx::linspace<coord_t>(
+        static_cast<coord_t>(hdr.voxel_start_x),
+        static_cast<coord_t>(voxel_end_x),
+        image_width);
+    auto pix_coords_y = matx::linspace<coord_t>(
+        static_cast<coord_t>(hdr.voxel_start_y),
+        static_cast<coord_t>(voxel_end_y),
+        image_height);
 
-  auto pix_coords_xclone = matx::clone<2>(pix_coords_x, {image_height, matxKeepDim});
-  auto pix_coords_yclone = matx::clone<2>(pix_coords_y, {matxKeepDim, image_width});
+    auto pix_coords_xclone = matx::clone<2>(pix_coords_x, {image_height, matxKeepDim});
+    auto pix_coords_yclone = matx::clone<2>(pix_coords_y, {matxKeepDim, image_width});
 
-  auto voxel_locations = matx::zipvec(
-      pix_coords_xclone, pix_coords_yclone,
-      matx::zeros<float>({image_height, image_width}));
+    return matx::zipvec(
+        pix_coords_xclone, pix_coords_yclone,
+        matx::zeros<coord_t>({image_height, image_width}));
+  };
 
   // -------------------------------------------------------------------
   // Configure sar_bp parameters
@@ -1473,6 +1825,7 @@ int main(int argc, char **argv) {
   }
   std::cout << std::endl;
   std::cout << "Pixel-z mode     : " << pixel_z_arg << std::endl;
+  std::cout << "Voxel precision  : " << vox_precision_arg << std::endl;
   std::cout << "Bulk mocomp      : ";
   if (apply_bulk_mocomp) {
     std::cout << "enabled";
@@ -1482,12 +1835,13 @@ int main(int argc, char **argv) {
   std::cout << std::endl;
   std::cout << "Image tiles      : " << image_tiles << " x " << image_tiles
             << (auto_image_tiles ? " (auto)" : " (manual)") << std::endl;
+  std::cout << "Transfer overlap : " << (overlap_transfers ? "enabled" : "disabled")
+            << std::endl;
 
   cudaStream_t stream;
   MATX_CUDA_CHECK(cudaStreamCreate(&stream));
   cudaExecutor exec{stream};
 
-  const bool apply_window = is_fx_domain && window_type != "none";
   const index_t ifft_shift = num_samples_raw / 2;
 
   // Bundle non-tensor state for run_bp_device(). The platform-positions and
@@ -1518,12 +1872,14 @@ int main(int argc, char **argv) {
       .image_tiles           = image_tiles,
       .is_fx_domain          = is_fx_domain,
       .is_int16_mode         = is_int16_mode,
-      .apply_window          = apply_window,
+      .window                = is_fx_domain ? window : RangeWindow::None,
+      .taylor_params         = taylor_params,
       .apply_bulk_mocomp     = apply_bulk_mocomp,
       .taylor_fast_add_third_order = taylor_fast_add_third_order,
       .pixel_z_mode          = pixel_z_mode,
       .sgn                   = sgn,
       .do_warmup             = do_warmup,
+      .overlap_transfers     = overlap_transfers,
       .output_file           = output_file,
       .gold_file             = gold_file,
       .cmap_file             = cmap_file,
@@ -1537,16 +1893,29 @@ int main(int argc, char **argv) {
       .h_ampsf               = h_ampsf,
   };
 
-  int dev_status;
-  if (use_fltflt_platform_inputs) {
-    auto blk_positions = make_tensor<matx::fltflt>({block_size, 3}, matx::MATX_DEVICE_MEMORY);
-    auto blk_rtm       = make_tensor<matx::fltflt>({block_size},    matx::MATX_DEVICE_MEMORY);
-    dev_status = run_bp_device(blk_positions, blk_rtm, voxel_locations, ctx);
-  } else {
-    auto blk_positions = make_tensor<double3>({block_size}, matx::MATX_DEVICE_MEMORY);
-    auto blk_rtm       = make_tensor<double>({block_size},  matx::MATX_DEVICE_MEMORY);
-    dev_status = run_bp_device(blk_positions, blk_rtm, voxel_locations, ctx);
-  }
+  // One positions / range-to-mcp buffer per upload slot (see run_bp_device()).
+  auto run_with_voxels = [&](const auto &voxel_locations) -> int {
+    if (use_fltflt_platform_inputs) {
+      std::array<tensor_t<matx::fltflt, 2>, NUM_UPLOAD_SLOTS> blk_positions;
+      std::array<tensor_t<matx::fltflt, 1>, NUM_UPLOAD_SLOTS> blk_rtm;
+      for (int s = 0; s < NUM_UPLOAD_SLOTS; s++) {
+        make_tensor(blk_positions[s], {block_size, 3}, matx::MATX_DEVICE_MEMORY);
+        make_tensor(blk_rtm[s],       {block_size},    matx::MATX_DEVICE_MEMORY);
+      }
+      return run_bp_device(blk_positions, blk_rtm, voxel_locations, ctx);
+    } else {
+      std::array<tensor_t<double3, 1>, NUM_UPLOAD_SLOTS> blk_positions;
+      std::array<tensor_t<double, 1>, NUM_UPLOAD_SLOTS> blk_rtm;
+      for (int s = 0; s < NUM_UPLOAD_SLOTS; s++) {
+        make_tensor(blk_positions[s], {block_size}, matx::MATX_DEVICE_MEMORY);
+        make_tensor(blk_rtm[s],       {block_size}, matx::MATX_DEVICE_MEMORY);
+      }
+      return run_bp_device(blk_positions, blk_rtm, voxel_locations, ctx);
+    }
+  };
+  const int dev_status = double_voxels
+      ? run_with_voxels(make_voxel_locations(double{}))
+      : run_with_voxels(make_voxel_locations(float{}));
   if (dev_status != 0) return dev_status;
 
 

@@ -39,7 +39,7 @@ MatX tests the following types in unit tests:
    * `float`
    * `double`
 #. Complex
-   * `matxfp16Complex`
+   * `matxFp16Complex`
    * `matxBf16Complex`
    * `cuda::std::complex<float>`
    * `cuda::std::complex<double>`
@@ -47,8 +47,15 @@ MatX tests the following types in unit tests:
 Since MatX attempts to have parity for all functionality on both host and device, all types above
 are useable in both scenarios. While most types above are common C++ types, there are notable exceptions:
 
-- Native half precision types (`__half`/`__nv_bfloat16`) are swapped for `matxFp16` and `matxBf16`. This is done because the native types do not provide the full set of operator overloads on both the host and device. The same concept applies to the complex versions `matxfp16Complex` and `matxBf16Complex`.
+- Native half precision types (`__half`/`__nv_bfloat16`) are swapped for `matxFp16` and `matxBf16`. This is done because the native types do not provide the full set of operator overloads on both the host and device. The same concept applies to the complex versions `matxFp16Complex` and `matxBf16Complex`.
 - Complex `float` and `double` use the `cuda::std` versions rather than `std::` since `std::complex` does not work in device code. libcudacxx is included with the CUDA toolkit.
+
+For ``matxFp16Complex`` and ``matxBf16Complex``, ``matx::arg(z)`` returns the phase in radians
+and supplies the imaginary component of ``matx::log(z)``. On host and device, ``matx::abs(z)``
+computes the magnitude in ``float`` before converting it to the underlying half type. Complex
+``sin`` and ``tan`` also compute in ``float`` before converting back to the input type.
+``matx::pow(base, z)`` accepts a real ``matxFp16`` or ``matxBf16`` base matching the component
+type of the complex exponent.
 
 
 User-defined types

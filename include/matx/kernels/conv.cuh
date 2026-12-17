@@ -106,7 +106,7 @@ __global__ void Conv1D(OutType d_out, const InType d_in, const FilterType d_filt
       const int32_t gidx_begin = static_cast<int32_t>(chunk_idx * CONV1D_ELEMENTS_PER_BLOCK - filter_len + 1);
       const index_t lo = cuda::std::max<index_t>(gidx_begin, 0);
       const index_t hi = cuda::std::min<index_t>(gidx_end, signal_len) - 1;
-      detail::WithInputRangeReader(d_in, d_in, lo, hi, [&](auto read, index_t shift) {
+      auto stage = [&](auto read, index_t shift) {
         for (int32_t lidx = threadIdx.x, gidx = gidx_begin + static_cast<int32_t>(threadIdx.x);
             gidx < gidx_end;
             gidx += SPLIT_LOAD_BATCH * THREADS, lidx += SPLIT_LOAD_BATCH * THREADS) {
@@ -127,7 +127,16 @@ __global__ void Conv1D(OutType d_out, const InType d_in, const FilterType d_filt
           }
         }
         return 0;
-      });
+      };
+      if constexpr (InType::Rank() == 1) {
+        detail::WithInputRangeReader(d_in, d_in, lo, hi, stage);
+      } else {
+        // A batched input is read one batch row at a time: the reader takes
+        // the row from an accessor bound to this block's batch indices.
+        const detail::TensorAccessor<InType, false> d_in_acc(d_in);
+        const auto d_in_b = detail::bind_first_n<InType::Rank() - 1>(d_in_acc, bdims);
+        detail::WithInputRangeReader(d_in, d_in_b, lo, hi, stage);
+      }
     } else {
       // Batching only for 4-byte types: it was neutral to slower on larger types.
       constexpr int LOAD_BATCH = (sizeof(intype_strip) == 4) ? 4 : 1;

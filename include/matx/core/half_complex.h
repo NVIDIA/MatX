@@ -677,7 +677,7 @@ conj(const matxHalfComplex<T> &x)
 }
 
 /**
- * @brief Sbsolute value operator
+ * @brief Complex magnitude computed in float precision
  * 
  * @tparam T Underlying type
  * @param x Value of input
@@ -686,16 +686,12 @@ conj(const matxHalfComplex<T> &x)
 template <typename T>
 __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ T abs(const matxHalfComplex<T> &x)
 {
-#ifdef __CUDA_ARCH__
-  return sqrt(x.real() * x.real() + x.imag() * x.imag());
-#else
   return static_cast<T>(
-      hypot(static_cast<float>(x.real()), static_cast<float>(x.imag())));
-#endif
+      cuda::std::hypot(static_cast<float>(x.real()), static_cast<float>(x.imag())));
 }
 
 /**
- * @brief Argument operator
+ * @brief Complex phase angle in radians
  * 
  * @tparam T Underlying type
  * @param x Value of input
@@ -704,8 +700,8 @@ __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ T abs(const matxHalfComplex<T> &x)
 template <typename T>
 __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ T arg(const matxHalfComplex<T> &x)
 {
-  return static_cast<T>(cuda::std::atan2(static_cast<float>(x.real()),
-                                         static_cast<float>(x.imag())));
+  return static_cast<T>(
+      cuda::std::atan2(static_cast<float>(x.imag()), static_cast<float>(x.real())));
 }
 
 /**
@@ -840,25 +836,24 @@ pow(const matxHalfComplex<T> &x, const T &y)
 }
 
 /**
- * @brief Power perator
+ * @brief Raise a real half-precision base to a half-complex exponent
  * 
  * @tparam T Underlying type
- * @param x Value of input
- * @param y value of exponent
+ * @param x Base
+ * @param y Exponent
  * @return Result of operation 
  */
 template <class T>
 __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ matxHalfComplex<T>
 pow(const T &x, const matxHalfComplex<T> &y)
 {
-  cuda::std::complex<float> tmp{static_cast<float>(y.real()),
-                                static_cast<float>(y.imag())};
-  tmp = cuda::std::pow(x, pow);
-  return {static_cast<T>(tmp.real()), static_cast<T>(tmp.imag())};
+  const cuda::std::complex<float> exponent{static_cast<float>(y.real()),
+                                           static_cast<float>(y.imag())};
+  return cuda::std::pow(static_cast<float>(x), exponent);
 }
 
 /**
- * @brief Sine perator
+ * @brief Complex sine
  * 
  * @tparam T Underlying type
  * @param x Value of input
@@ -868,7 +863,9 @@ template <class T>
 __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ matxHalfComplex<T>
 sin(const matxHalfComplex<T> &x)
 {
-  return sinh(matxHalfComplex<T>{-static_cast<float>(x.imag()), x.real()});
+  const cuda::std::complex<float> value{static_cast<float>(x.real()),
+                                        static_cast<float>(x.imag())};
+  return cuda::std::sin(value);
 }
 
 /**
@@ -886,7 +883,7 @@ cos(const matxHalfComplex<T> &x)
 }
 
 /**
- * @brief Tangent perator
+ * @brief Complex tangent
  * 
  * @tparam T Underlying type
  * @param x Value of input
@@ -896,7 +893,9 @@ template <class T>
 __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ matxHalfComplex<T>
 tan(const matxHalfComplex<T> &x)
 {
-  return tanh(matxHalfComplex<T>{-static_cast<float>(x.imag()), x.real()});
+  const cuda::std::complex<float> value{static_cast<float>(x.real()),
+                                        static_cast<float>(x.imag())};
+  return cuda::std::tan(value);
 }
 
 /**

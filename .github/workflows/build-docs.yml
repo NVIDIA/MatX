@@ -36,26 +36,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  Authorization:
-    name: Authorization
-    runs-on: blossom
-    outputs:
-      args: ${{ env.args }}
-
-    # This job only runs for pull request merges or manually via the Actions tab
-    if: |
-         contains( 'cliffburdick,awthomp,tbensonatl,tylera-nvidia,luitjens,tmartin-gh,', format('{0},', github.actor))
-    steps:
-      - name: Check if comment is issued by authorized person
-        run: blossom-ci
-        env:
-          OPERATION: 'AUTH'
-          REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO_KEY_DATA: ${{ secrets.BLOSSOM_KEY }}
-
   deploy:
     name: Deploy Github Pages
-    needs: [Authorization]
+    if: contains(fromJSON('["cliffburdick","awthomp","tbensonatl","tylera-nvidia","luitjens","tmartin-gh"]'), github.actor)
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -67,7 +50,7 @@ jobs:
         password: ${{ secrets.DOCS_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Build Docs
         run: |
           mkdir build
@@ -75,12 +58,12 @@ jobs:
           /opt/nvidia/run_from_venv.sh cmake .. -DMATX_BUILD_DOCS=ON
           /opt/nvidia/run_from_venv.sh make
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: 'build/docs_input/sphinx/'
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 

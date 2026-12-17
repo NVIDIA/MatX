@@ -337,7 +337,7 @@ public:
           "        }\n" +
           "      }\n" +
           "    }\n" +
-          "    auto in_val = detail::get_value<CapType>(op_, indices...);\n" +
+          "    auto in_val = detail::get_value<CapType>(static_cast<const decltype(op_)&>(op_), indices...);\n" +
           "    using out_type = decltype(out_.template operator()<CapType>(indices...));\n" +
           "    if (!valid) {\n" +
           "      return in_val;\n" +
@@ -453,6 +453,14 @@ public:
 #endif
         }
         else if constexpr (Cap == OperatorCapability::ELEMENTS_PER_THREAD) {
+          if constexpr (is_tensor_view_v<T> && T::Rank() > 0) {
+            // Broadcast input loads may vectorize, but a vector store to a
+            // zero-stride destination would overwrite unrelated elements.
+            if (out_.Stride(T::Rank() - 1) == 0) {
+              return cuda::std::array<ElementsPerThread, 2>{ElementsPerThread::ONE,
+                                                          ElementsPerThread::ONE};
+            }
+          }
           if constexpr (ContainsBlockReduction<Op>()) {
             if constexpr (cuda::std::is_same_v<remove_cvref_t<InType>, EPTQueryInput>) {
               if (!in.jit) {

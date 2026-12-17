@@ -131,7 +131,9 @@ inline void matxResamplePoly1DInternal(OutType &o, const InType &i,
 
   // Desired number of blocks to reach high occupancy
   constexpr index_t DESIRED_MIN_GRID_SIZE = 8192;
-  const int num_batches = static_cast<int>(TotalSize(i)/i.Size(i.Rank() - 1));
+  // Batches go in grid.x. Count them from the leading extents: the input's
+  // total size can exceed index_t even when each extent fits.
+  const int num_batches = static_cast<int>(detail::BatchCount(i));
   dim3 grid(num_batches, 1, 1);
   // comp_unit is either a thread or a warp, depending on the kernel. It is the size of the computational
   // unit that collectively computes a single output value.
@@ -235,7 +237,7 @@ inline void matxResamplePoly1DInternal(OutType &o, const InType &i,
   const index_t filter_len_half = filter_len / 2;
   const index_t filter_central_tap = (filter_len - 1) / 2;
   const index_t max_input_ind = input_len - 1;
-  const index_t batch_count = TotalSize(o) / output_len;
+  const index_t batch_count = detail::BatchCount(o);
   const filter_t scale = static_cast<filter_t>(static_cast<filter_inner_t>(up));
 
   auto run_batch = [&](index_t batch_idx) {

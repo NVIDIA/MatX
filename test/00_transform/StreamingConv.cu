@@ -42,6 +42,7 @@
 
 #include "gtest/gtest.h"
 #include "prerun_tester.h"
+#include "streaming_batch_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -141,8 +142,8 @@ bool run_case(Exec &exec, index_t N, index_t L, matxConvCorrMode_t mode,
 
   double max_abs = 0.0, max_err = 0.0;
   for (index_t i = 0; i < M; i++) {
-    max_abs = std::max(max_abs, static_cast<double>(cuda::std::abs(ref(ref_off + i))));
-    max_err = std::max(max_err, static_cast<double>(cuda::std::abs(acc(i) - ref(ref_off + i))));
+    max_abs = NanMax(max_abs, static_cast<double>(cuda::std::abs(ref(ref_off + i))));
+    max_err = NanMax(max_err, static_cast<double>(cuda::std::abs(acc(i) - ref(ref_off + i))));
   }
   const double tol = std::is_same_v<S, double> ? 1e-10 : 1e-4;
   const bool ok = max_err < tol * (1.0 + max_abs);
@@ -380,8 +381,8 @@ TEST(StreamingConv, TransformValuedFilterMaterializes)
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t i = 0; i < N; i++) {
     const float expected = 2.0f * ref(i);
-    max_abs = std::max(max_abs, std::fabs(expected));
-    max_err = std::max(max_err, std::fabs(acc(i) - expected));
+    max_abs = NanMax(max_abs, std::fabs(expected));
+    max_err = NanMax(max_err, std::fabs(acc(i) - expected));
   }
   EXPECT_LT(max_err, 1e-4f * (1.0f + max_abs)) << "max_err=" << max_err;
 }
@@ -421,8 +422,8 @@ inline float max_rel_err(const matx::tensor_t<float, 1> &a,
   float max_abs = 0.0f, max_err = 0.0f;
   for (index_t i = 0; i < N; i++) {
     const float expected = scale * ref(i);
-    max_abs = std::max(max_abs, std::fabs(expected));
-    max_err = std::max(max_err, std::fabs(a(i) - expected));
+    max_abs = NanMax(max_abs, std::fabs(expected));
+    max_err = NanMax(max_err, std::fabs(a(i) - expected));
   }
   return max_err / (1.0f + max_abs);
 }
@@ -582,5 +583,219 @@ TEST(StreamingConv, HostExecutorMatchesOneShot)
         run_case(exec, N, L, mode, chunk);
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Batched streams: one object filters every row of a [batch..., n] segment.
+// Each row is a different signal, and the reference is the one-shot
+// conv1d over the whole [batch..., N] signal (N >= L), which batches over the
+// same leading dimensions and broadcasts the 1D filter.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template <typename T, size_t BATCH_RANK, typename Exec>
+bool run_batched_case(Exec &exec, const cuda::std::array<index_t, BATCH_RANK> &batch,
+                      index_t N, index_t L, matxConvCorrMode_t mode,
+                      const std::vector<index_t> &chunks, SegLayout layout = SegLayout::Dense)
+{
+  using S = typename inner_op_type_t<T>::type;
+  std::string desc = "batch=" + BatchStr(batch) + " N=" + std::to_string(N) +
+                     " L=" + std::to_string(L) + " mode=" + std::to_string(static_cast<int>(mode)) +
+                     " layout=" + SegLayoutName(layout) + " chunks=";
+  for (auto c : chunks) { desc += std::to_string(c) + ","; }
+
+  auto h = make_tensor<S>({L});
+  for (index_t k = 0; k < L; k++) {
+    h(k) = std::cos(S(0.2) * static_cast<S>(k)) / static_cast<S>(L);
+  }
+  auto sig = MakeBatchedSignal<T>(batch, N, N, 1);       // reference input
+  auto store = MakeSegmentStore<T>(batch, N, layout);     // what feed() reads
+
+  const index_t M = one_shot_len(N, L, mode);
+  auto ref = make_tensor<T>(BatchedShape(batch, M));
+  (ref = conv1d(sig, h, mode)).run(exec);
+
+  const index_t max_chunk = *std::max_element(chunks.begin(), chunks.end());
+  auto stream_obj = make_conv1d_stream<T>(h, {.mode = mode}, batch, exec);
+  auto frame = make_tensor<T>(BatchedShape(batch, stream_obj.max_output(max_chunk)));
+  auto acc = make_tensor<T>(BatchedShape(batch, M));
+
+  index_t off = 0;
+  auto collect = [&](index_t cnt) {
+    if (cnt > 0 && off + cnt <= M) {
+      (detail::SliceLastDim(acc, off, off + cnt) = detail::SliceLastDim(frame, 0, cnt)).run(exec);
+    }
+    off += cnt;
+  };
+  size_t ci = 0;
+  for (index_t g = 0; g < N; ) {
+    const index_t nl = std::min(chunks[ci++ % chunks.size()], N - g);
+    collect(WithSegment(store, layout, g, nl,
+                        [&](const auto &seg) { return stream_obj.feed(seg, frame); }));
+    g += nl;
+  }
+  collect(stream_obj.flush(frame));
+  exec.sync();
+
+  EXPECT_EQ(off, M) << desc;
+  if (off != M) return false;
+
+  double max_err, max_abs;
+  MaxAbsErr(acc, ref, BatchRows(batch) * M, max_err, max_abs);
+  const double tol = std::is_same_v<S, double> ? 1e-10 : 1e-4;
+  const bool ok = max_err < tol * (1.0 + max_abs);
+  EXPECT_TRUE(ok) << desc << " max_err=" << max_err << " max_abs=" << max_abs;
+  return ok;
+}
+
+using Batch1 = cuda::std::array<index_t, 1>;
+using Batch2 = cuda::std::array<index_t, 2>;
+
+} // namespace
+
+// Every mode with odd and even filters, the degenerate L == 1 filter, and
+// fixed and varying feed sizes, for rank-1 and rank-2 batches.
+TEST(StreamingConv, BatchedMatchesOneShotAllModes)
+{
+  cudaExecutor exec{};
+  const index_t N = 2048;
+  const std::vector<std::vector<index_t>> schedules = {{1}, {7}, {500}, {1, 7, 64, 3, 1000}};
+  for (matxConvCorrMode_t mode : {MATX_C_MODE_FULL, MATX_C_MODE_SAME, MATX_C_MODE_VALID}) {
+    for (index_t L : {index_t(33), index_t(32), index_t(1)}) {
+      for (const auto &sched : schedules) {
+        run_batched_case<float>(exec, Batch1{3}, N, L, mode, sched);
+        run_batched_case<float>(exec, Batch2{2, 3}, N, L, mode, sched);
+      }
+    }
+  }
+}
+
+// Other element types, a long filter, segments whose rows sit at a stride
+// unlike the retain buffer's (still the two-segment input), and stride-2 time
+// views (the concat fallback).
+TEST(StreamingConv, BatchedTypesAndSegmentLayouts)
+{
+  cudaExecutor exec{};
+  const std::vector<index_t> sched = {1, 7, 500};
+  for (SegLayout layout : {SegLayout::Dense, SegLayout::PaddedRows, SegLayout::Strided}) {
+    for (matxConvCorrMode_t mode : {MATX_C_MODE_FULL, MATX_C_MODE_SAME, MATX_C_MODE_VALID}) {
+      run_batched_case<float>(exec, Batch1{3}, 2048, 1024, mode, sched, layout);
+      run_batched_case<double>(exec, Batch1{2}, 2048, 33, mode, sched, layout);
+      run_batched_case<cuda::std::complex<float>>(exec, Batch2{2, 2}, 2048, 32, mode, sched, layout);
+      run_batched_case<cuda::std::complex<double>>(exec, Batch1{2}, 2048, 33, mode, sched, layout);
+    }
+  }
+}
+
+TEST(StreamingConv, BatchedHostExecutorMatchesOneShot)
+{
+  SingleThreadedHostExecutor exec{};
+  const index_t N = 1024;
+  for (matxConvCorrMode_t mode : {MATX_C_MODE_FULL, MATX_C_MODE_SAME, MATX_C_MODE_VALID}) {
+    for (SegLayout layout : {SegLayout::Dense, SegLayout::Strided}) {
+      run_batched_case<float>(exec, Batch1{3}, N, 33, mode, {7, 500}, layout);
+      run_batched_case<float>(exec, Batch2{2, 2}, N, 32, mode, {500}, layout);
+    }
+  }
+}
+
+// Batch-shape validation: a zero batch extent is rejected at construction, and
+// a segment or output whose batch dimensions differ from the stream's is
+// rejected before the segment's lifecycle starts.
+TEST(StreamingConv, BatchedShapeValidation)
+{
+  cudaExecutor exec{};
+  using T = float;
+  const index_t B = 3, N = 64, L = 9;
+  auto h = make_tensor<T>({L});
+  for (index_t k = 0; k < L; k++) { h(k) = 1.0f / static_cast<float>(k + 1); }
+  // Only an unbatched object can be constructed without a batch shape.
+  using Filt = decltype(h);
+  static_assert(std::is_constructible_v<Conv1DStream<T, Filt, cudaExecutor>, const Filt &,
+                                        const Conv1DStreamParams &, cudaExecutor>);
+  static_assert(!std::is_constructible_v<Conv1DStream<T, Filt, cudaExecutor, 1>, const Filt &,
+                                         const Conv1DStreamParams &, cudaExecutor>);
+  // A braced executor as the third argument still selects the unbatched
+  // overload: the braced batched overload requires its executor argument.
+  static_assert(std::is_same_v<decltype(make_conv1d_stream<T>(h, Conv1DStreamParams{}, {0})),
+                               Conv1DStream<T, Filt, cudaExecutor>>);
+  static_assert(std::is_same_v<decltype(make_conv1d_stream<T>(h, Conv1DStreamParams{}, {0, true})),
+                               Conv1DStream<T, Filt, cudaExecutor>>);
+  EXPECT_THROW((make_conv1d_stream<T>(h, {.mode = MATX_C_MODE_FULL}, {0}, exec)),
+               detail::matxException);
+
+  auto sig = MakeBatchedSignal<T>(Batch1{B}, N, N, 1);
+  auto wrong_sig = MakeBatchedSignal<T>(Batch1{B + 1}, N, N, 1);
+  auto stream_obj = make_conv1d_stream<T>(h, {.mode = MATX_C_MODE_FULL}, {B}, exec);
+  EXPECT_EQ(stream_obj.batch_shape()[0], B);
+  auto frame = make_tensor<T>({B, stream_obj.max_output(N)});
+  auto wrong_frame = make_tensor<T>({B - 1, stream_obj.max_output(N)});
+  {
+    PreRunLifecycle seg_life;
+    auto seg = make_prerun_tester(wrong_sig, seg_life);
+    EXPECT_THROW(stream_obj.feed(seg, frame), detail::matxException);
+    ExpectLifecycleClean(seg_life, "segment with the wrong batch shape", /*expected_calls=*/0);
+  }
+  {
+    PreRunLifecycle seg_life;
+    auto seg = make_prerun_tester(sig, seg_life);
+    EXPECT_THROW(stream_obj.feed(seg, wrong_frame), detail::matxException);
+    ExpectLifecycleClean(seg_life, "output with the wrong batch shape", /*expected_calls=*/0);
+  }
+  {
+    PreRunLifecycle seg_life;
+    auto seg = make_prerun_tester(sig, seg_life);
+    EXPECT_EQ(stream_obj.feed(seg, frame), N);
+    ExpectLifecycleClean(seg_life, "batched feed");
+  }
+  EXPECT_THROW(stream_obj.flush(wrong_frame), detail::matxException);
+  EXPECT_EQ(stream_obj.flush(frame), L - 1);
+  exec.sync();
+}
+
+// A computed batched segment: remap<0> selects a subset of a wider signal's
+// rows. With L == 1 each segment goes straight to conv1d; otherwise it is read
+// through the concat fallback.
+TEST(StreamingConv, BatchedRemappedRowsMatchOneShot)
+{
+  cudaExecutor exec{};
+  using T = float;
+  const index_t rows = 6, N = 4096, chunk = 1000;
+  auto sig = MakeBatchedSignal<T>(Batch1{rows}, N, N, 1);
+  auto pick = make_tensor<index_t>({3});
+  pick(0) = 4; pick(1) = 0; pick(2) = 3;
+  auto picked = make_tensor<T>({3, N});
+  (picked = remap<0>(sig, pick)).run(exec);
+
+  for (index_t L : {index_t(1), index_t(33)}) {
+    auto h = make_tensor<T>({L});
+    for (index_t k = 0; k < L; k++) {
+      h(k) = std::cos(0.2f * static_cast<float>(k)) / static_cast<float>(L);
+    }
+    auto ref = make_tensor<T>({3, N});
+    (ref = conv1d(picked, h, MATX_C_MODE_SAME)).run(exec);
+
+    auto stream_obj = make_conv1d_stream<T>(h, {.mode = MATX_C_MODE_SAME}, {3}, exec);
+    auto frame = make_tensor<T>({3, stream_obj.max_output(chunk)});
+    auto acc = make_tensor<T>({3, N});
+    index_t off = 0;
+    auto collect = [&](index_t cnt) {
+      if (cnt > 0 && off + cnt <= N) {
+        (slice(acc, {0, off}, {3, off + cnt}) = slice(frame, {0, 0}, {3, cnt})).run(exec);
+      }
+      off += cnt;
+    };
+    for (index_t g = 0; g < N; g += chunk) {
+      const index_t nl = std::min(chunk, N - g);
+      collect(stream_obj.feed(remap<0>(slice(sig, {0, g}, {rows, g + nl}), pick), frame));
+    }
+    collect(stream_obj.flush(frame));
+    exec.sync();
+    ASSERT_EQ(off, N) << "L=" << L;
+    double max_err, max_abs;
+    MaxAbsErr(acc, ref, 3 * N, max_err, max_abs);
+    EXPECT_LT(max_err, 1e-4 * (1.0 + max_abs)) << "L=" << L << " max_err=" << max_err;
   }
 }

@@ -411,7 +411,7 @@ public:
 
     if constexpr (has_is_initialized_v<Tensor>) {
       if (!ten.IsInitialized()) {
-        cuda::std::array<matx::index_t, RANK> shape;
+        cuda::std::array<matx::index_t, RANK> shape{};
         std::copy_n(info.shape.begin(), RANK, std::begin(shape));
         // The copy below writes from host code, so use the default
         // host-accessible allocation path.

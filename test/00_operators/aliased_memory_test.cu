@@ -358,6 +358,51 @@ TYPED_TEST(OperatorTestsFloatAllExecs, CorrMapAliasing)
   MATX_EXIT_HANDLER();
 }
 
+// filter() assigned directly to its own input must throw. Each block reads the
+// last inputs of the block before it, which that block may already have
+// overwritten, so even the identical layout is unsafe.
+TEST(FilterAliasing, InPlaceThrows)
+{
+  MATX_ENTER_HANDLER();
+  cudaExecutor exec{};
+  auto a = make_tensor<float>({2, 100});
+  auto b = make_tensor<float>({2, 100});
+  (a = ones<float>({2, 100})).run(exec);
+  const cuda::std::array<float, 1> h_rec{0.5f};
+  const cuda::std::array<float, 2> h_nonrec{1.0f, 0.5f};
+
+  // Recursive and FIR-only filters, in place
+  EXPECT_THROW((a = filter(a, h_rec, h_nonrec)).run(exec), matx::detail::matxException);
+  EXPECT_THROW((a = filter(a, cuda::std::array<float, 0>{}, h_nonrec)).run(exec),
+               matx::detail::matxException);
+
+  // A different output is fine
+  EXPECT_NO_THROW((b = filter(a, h_rec, h_nonrec)).run(exec));
+
+  // Inside a larger expression, or as the input of another transform, filter()
+  // writes a temporary, so assigning the result back to its input is safe
+  EXPECT_NO_THROW((a = as_type<float>(filter(a, h_rec, h_nonrec))).run(exec));
+  auto c = make_tensor<float>({100});
+  auto taps = make_tensor<float>({3});
+  (c = ones<float>({100})).run(exec);
+  (taps = ones<float>({3})).run(exec);
+  EXPECT_NO_THROW((c = conv1d(as_type<float>(filter(c, h_rec, h_nonrec)), taps, MATX_C_MODE_SAME)).run(exec));
+  exec.sync();
+
+  // A transform in filter()'s input that reads the output is conservatively
+  // flagged. Its temporary is allocated before the check, and must be freed
+  // when the check throws.
+  size_t before = 0, after = 0, total = 0, max = 0;
+  matxGetMemoryStats(&before, &total, &max);
+  EXPECT_THROW((c = filter(as_type<float>(conv1d(c, taps, MATX_C_MODE_SAME)), h_rec, h_nonrec)).run(exec),
+               matx::detail::matxException);
+  exec.sync();
+  matxGetMemoryStats(&after, &total, &max);
+  EXPECT_EQ(after, before);
+
+  MATX_EXIT_HANDLER();
+}
+
 // Dropping the innermost dimension preserves its stride in the resulting view.
 TYPED_TEST(OperatorTestsNumericAllExecs, DroppedDimensionInPlaceDivision)
 {

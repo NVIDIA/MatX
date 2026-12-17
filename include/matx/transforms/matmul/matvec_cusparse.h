@@ -40,6 +40,7 @@
 #include "matx/core/cache.h"
 #include "matx/core/sparse_tensor.h"
 #include "matx/core/tensor.h"
+#include "matx/transforms/cuda_type_utils.h"
 #include "matx/kernels/matvec.cuh"
 
 namespace matx {
@@ -104,6 +105,8 @@ public:
     }
 
     [[maybe_unused]] cusparseStatus_t ret = cusparseCreate(&handle_);
+    MATX_ASSERT(ret == CUSPARSE_STATUS_SUCCESS, matxMatMulError);
+    ret = cusparseSetStream(handle_, params_.stream);
     MATX_ASSERT(ret == CUSPARSE_STATUS_SUCCESS, matxMatMulError);
 
     // Create cuSPARSE handle for sparse matrix A.
