@@ -84,6 +84,11 @@ void FillMultiGpu(Distributed &tensor, Generator &&generator) {
     matx::detail::CudaDeviceGuard guard{fragment.endpoint.device_id};
     MATX_CUDA_CHECK(cudaMemcpy(tensor.LocalView(local).Data(), host.data(),
                                host.size() * sizeof(float), cudaMemcpyDefault));
+    // A host-to-device cudaMemcpy from pageable memory can return before the
+    // data reaches the device, and the executor's non-blocking streams do not
+    // wait on the default stream. Finish the fill before distributed work reads
+    // the fragment.
+    MATX_CUDA_CHECK(cudaDeviceSynchronize());
   }
 }
 
@@ -208,6 +213,8 @@ TEST(DistributedTensorMultiGpu, BatchedMatmulEightGpuSharded) {
                                elements * sizeof(float), cudaMemcpyDefault));
     MATX_CUDA_CHECK(cudaMemcpy(b.LocalView(local).Data(), host_b.data(),
                                elements * sizeof(float), cudaMemcpyDefault));
+    // See FillMultiGpu: finish the pageable copies before the executor reads.
+    MATX_CUDA_CHECK(cudaDeviceSynchronize());
   }
 
   (output = matmul(a, b)).run(executor);
@@ -295,6 +302,8 @@ TEST(DistributedTensorMultiGpu, BatchedCholTwoGpuSharded) {
     matx::detail::CudaDeviceGuard guard{fragment.endpoint.device_id};
     MATX_CUDA_CHECK(cudaMemcpy(input.LocalView(local).Data(), host.data(),
                                elements * sizeof(float), cudaMemcpyDefault));
+    // See FillMultiGpu: finish the pageable copy before the executor reads.
+    MATX_CUDA_CHECK(cudaDeviceSynchronize());
   }
 
   (output = chol(input)).run(executor);
@@ -378,6 +387,8 @@ TEST(DistributedTensorMultiGpu, BatchedFftEightGpuSharded) {
     MATX_CUDA_CHECK(cudaMemcpy(input.LocalView(local).Data(), host.data(),
                                host.size() * sizeof(complex_type),
                                cudaMemcpyDefault));
+    // See FillMultiGpu: finish the pageable copy before the executor reads.
+    MATX_CUDA_CHECK(cudaDeviceSynchronize());
   }
 
   auto execute = [&]() { (output = fft(input)).run(executor); };
