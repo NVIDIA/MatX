@@ -116,6 +116,11 @@ void FillDistributed(Distributed &tensor, Generator &&generator) {
     MATX_CUDA_CHECK(cudaMemcpy(tensor.LocalView(local).Data(), host.data(),
                                host.size() * sizeof(host[0]),
                                cudaMemcpyDefault));
+    // A host-to-device cudaMemcpy from pageable memory can return before the
+    // data reaches the device, and the executor's non-blocking streams do not
+    // wait on the default stream. Finish the fill before distributed work reads
+    // the fragment.
+    MATX_CUDA_CHECK(cudaDeviceSynchronize());
   }
 }
 

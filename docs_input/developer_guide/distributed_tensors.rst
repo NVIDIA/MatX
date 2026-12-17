@@ -86,6 +86,11 @@ Input fragments are initialized through ``LocalView(i)``. Assignment from a
 regular tensor to a distributed tensor is intentionally unavailable because it
 would hide a scatter and its distribution policy.
 
+The executor runs each endpoint's work on its own non-blocking stream, which
+does not wait for work on the default stream or any other stream. Finish
+initialization before running distributed work, either by issuing it on the
+endpoint's stream through ``exec.ForEndpoint`` or by synchronizing the device.
+
 Batch-local transforms
 ======================
 
