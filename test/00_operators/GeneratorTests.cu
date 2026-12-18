@@ -35,8 +35,11 @@
 #include "test_types.h"
 #include "utilities.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
+#include <utility>
 
 using namespace matx;
 
@@ -139,6 +142,11 @@ TYPED_TEST(BasicGeneratorTestsFloatNonComplex, Windows)
   // example-end taylor-gen-test-1
   MATX_TEST_ASSERT_COMPARE(pb, ov, "taylor", 0.01);
 
+  // example-begin kaiser-gen-test-1
+  // Assign a Kaiser window of size `win_size` with beta = 8 to `ov`
+  (ov = kaiser<0>({win_size}, 8.0)).run(exec);
+  // example-end kaiser-gen-test-1
+  MATX_TEST_ASSERT_COMPARE(pb, ov, "kaiser", 0.01);
 
   MATX_EXIT_HANDLER();
 }
@@ -182,6 +190,14 @@ TYPED_TEST(BasicGeneratorTestsFloatNonComplex, SingleElementWindows)
   EXPECT_EQ(static_cast<float>(ov(0)), 1.0f);
 
   (ov = taylor<0, WindowType>({1}, {.sym = false})).run(exec);
+  exec.sync();
+  EXPECT_EQ(static_cast<float>(ov(0)), 1.0f);
+
+  (ov = kaiser<0, WindowType>({1}, 8.0)).run(exec);
+  exec.sync();
+  EXPECT_EQ(static_cast<float>(ov(0)), 1.0f);
+
+  (ov = kaiser<0, WindowType>({1}, 8.0, false)).run(exec);
   exec.sync();
   EXPECT_EQ(static_cast<float>(ov(0)), 1.0f);
 
@@ -293,6 +309,161 @@ TEST(OperatorTests, TaylorWindowNbarLimit)
   EXPECT_NO_THROW(taylor<0>({16}, {.nbar = 24}));
   EXPECT_THROW(taylor<0>({16}, {.nbar = 25}), detail::matxException);
   EXPECT_NO_THROW((taylor<0, float, 32>({16}, {.nbar = 25})));
+
+  MATX_EXIT_HANDLER();
+}
+#endif
+
+template <typename TensorType>
+class KaiserWindowTests : public ::testing::Test {
+};
+using KaiserWindowTypes =
+    TupleToTypes<TypedCartesianProduct<MatXFloatNonComplexNonHalfTuple, ExecutorTypesAllWithJIT>::type>::type;
+TYPED_TEST_SUITE(KaiserWindowTests, KaiserWindowTypes);
+
+TYPED_TEST(KaiserWindowTests, MatchesScipy)
+{
+  MATX_ENTER_HANDLER();
+
+  using TestType = cuda::std::tuple_element_t<0, TypeParam>;
+  using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
+  ExecType exec{};
+
+  // I0 comes from its power series below 12 (float) or 24 (double) and from its asymptotic expansion above, so
+  // these betas cover both parts in both precisions. I0(120) overflows a float.
+  const std::pair<double, const char *> cases[] = {
+      {0.0, "beta0"}, {5.0, "beta5"}, {8.0, "beta8"}, {14.0, "beta14"}, {30.0, "beta30"}, {120.0, "beta120"}};
+
+  // Even and odd lengths place the window center between samples and on a sample
+  for (const index_t win_size : {index_t{100}, index_t{101}}) {
+    auto pb = std::make_unique<detail::MatXPybind>();
+    pb->InitAndRunTVGenerator<TestType>("00_operators", "kaiser_window", "run", {win_size});
+    auto ov = make_tensor<TestType>({win_size});
+
+    for (const auto &[beta, name] : cases) {
+      // Near the center the window changes by about beta times a change in sqrt(1 - r^2), so the rounding of
+      // that term in float gives errors of about beta float epsilons
+      const double thresh = cuda::std::is_same_v<TestType, double> ? 1e-12 : 2e-7 * std::max(beta, 2.0);
+      (ov = kaiser<0, TestType>({win_size}, beta)).run(exec);
+      exec.sync();
+      MATX_TEST_ASSERT_COMPARE(pb, ov, name, thresh);
+
+      // The window is exactly symmetric, and the center sample of an odd-length window is exactly 1
+      for (index_t i = 0; i < win_size / 2; i++) {
+        EXPECT_EQ(ov(i), ov(win_size - 1 - i)) << "beta " << beta << ", sample " << i;
+      }
+      if (win_size % 2 == 1) {
+        EXPECT_EQ(ov(win_size / 2), TestType(1)) << "beta " << beta;
+      }
+    }
+
+    // example-begin kaiser-gen-test-2
+    // A periodic Kaiser window for spectral analysis: the first `win_size` samples of a symmetric window of
+    // `win_size + 1` samples
+    (ov = kaiser<0, TestType>({win_size}, 8.0, false)).run(exec);
+    // example-end kaiser-gen-test-2
+    exec.sync();
+    const double periodic_thresh = cuda::std::is_same_v<TestType, double> ? 1e-12 : 2e-7 * 8.0;
+    MATX_TEST_ASSERT_COMPARE(pb, ov, "periodic", periodic_thresh);
+  }
+
+  MATX_EXIT_HANDLER();
+}
+
+TYPED_TEST(KaiserWindowTests, Separable2D)
+{
+  MATX_ENTER_HANDLER();
+
+  using TestType = cuda::std::tuple_element_t<0, TypeParam>;
+  using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
+  ExecType exec{};
+  const TestType thresh = cuda::std::is_same_v<TestType, double> ? TestType(1e-12) : TestType(1e-6);
+
+  const index_t rows = 33;
+  const index_t cols = 64;
+  auto img = make_tensor<TestType>({rows, cols});
+  auto row_win = make_tensor<TestType>({rows});
+  auto col_win = make_tensor<TestType>({cols});
+  (img = ones<TestType>({rows, cols})).run(exec);
+  (row_win = kaiser<0, TestType>({rows}, 5.0)).run(exec);
+  (col_win = kaiser<0, TestType>({cols}, 8.0)).run(exec);
+
+  // example-begin kaiser-gen-test-3
+  // Separable 2D Kaiser weighting of a `rows` x `cols` image, with a different beta along each dimension
+  (img = img * kaiser<0, TestType>({rows, cols}, 5.0) * kaiser<1, TestType>({rows, cols}, 8.0)).run(exec);
+  // example-end kaiser-gen-test-3
+  exec.sync();
+
+  for (index_t r = 0; r < rows; r++) {
+    for (index_t c = 0; c < cols; c++) {
+      EXPECT_NEAR(img(r, c), row_win(r) * col_win(c), thresh) << "at (" << r << ", " << c << ")";
+    }
+  }
+
+  MATX_EXIT_HANDLER();
+}
+
+TYPED_TEST(KaiserWindowTests, ExtremeBeta)
+{
+  MATX_ENTER_HANDLER();
+
+  using TestType = cuda::std::tuple_element_t<0, TypeParam>;
+  using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
+  ExecType exec{};
+  constexpr bool is_double = cuda::std::is_same_v<TestType, double>;
+
+  // Very large betas, up to the largest the window type accepts: the center sample is exactly 1, and every other
+  // sample is far below the smallest subnormal number, so it is exactly 0
+  {
+    const index_t win_size = 101;
+    auto ov = make_tensor<TestType>({win_size});
+    for (const double beta : {is_double ? 1e308 : 1e38, static_cast<double>(std::numeric_limits<TestType>::max())}) {
+      (ov = kaiser<0, TestType>({win_size}, beta)).run(exec);
+      exec.sync();
+      for (index_t i = 0; i < win_size; i++) {
+        EXPECT_EQ(ov(i), i == win_size / 2 ? TestType(1) : TestType(0)) << "beta " << beta << ", sample " << i;
+      }
+    }
+  }
+
+  // Edge samples that are subnormal, or just above the smallest normal number, keep their precision rather than
+  // flushing to zero. The references are high-precision values of I0(beta sqrt(1 - r^2)) / I0(beta).
+  {
+    const index_t win_size = is_double ? 4001 : 401;
+    const double beta = is_double ? 740.0 : 104.0;
+    constexpr double float_refs[] = {1.73962628982637635e-44, 7.07363157080379403e-41, 4.30040386851308867e-39};
+    constexpr double double_refs[] = {2.85572100158279698e-320, 3.43558625481361980e-311, 4.64875863251196051e-307};
+    const double *refs = is_double ? double_refs : float_refs;
+    auto ov = make_tensor<TestType>({win_size});
+    (ov = kaiser<0, TestType>({win_size}, beta)).run(exec);
+    exec.sync();
+    // Relative error of a few beta epsilons, as elsewhere in the window, plus the spacing of the subnormal numbers
+    const double eps = static_cast<double>(std::numeric_limits<TestType>::epsilon());
+    const double spacing = static_cast<double>(std::numeric_limits<TestType>::denorm_min());
+    for (index_t i = 0; i < 3; i++) {
+      const double tol = 4.0 * beta * eps * refs[i] + spacing;
+      EXPECT_NEAR(static_cast<double>(ov(i)), refs[i], tol) << "sample " << i;
+      EXPECT_EQ(ov(i), ov(win_size - 1 - i)) << "sample " << i;
+    }
+  }
+
+  MATX_EXIT_HANDLER();
+}
+
+#ifndef MATX_DISABLE_EXCEPTIONS
+TEST(OperatorTests, KaiserWindowInvalidBeta)
+{
+  MATX_ENTER_HANDLER();
+
+  // beta must be non-negative and no larger than the largest finite value of the window type; 0 is a rectangular
+  // window
+  EXPECT_NO_THROW(kaiser<0>({16}, 0.0));
+  EXPECT_THROW(kaiser<0>({16}, -1.0), detail::matxException);
+  EXPECT_THROW(kaiser<0>({16}, std::numeric_limits<double>::quiet_NaN()), detail::matxException);
+  EXPECT_THROW(kaiser<0>({16}, std::numeric_limits<double>::infinity()), detail::matxException);
+  EXPECT_NO_THROW((kaiser<0, float>({16}, static_cast<double>(std::numeric_limits<float>::max()))));
+  EXPECT_THROW((kaiser<0, float>({16}, 1e39)), detail::matxException);
+  EXPECT_NO_THROW((kaiser<0, double>({16}, 1e39)));
 
   MATX_EXIT_HANDLER();
 }

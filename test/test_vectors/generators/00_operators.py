@@ -89,6 +89,7 @@ class window:
         self.bartlett = np.bartlett(self.win_size)
         self.flattop = ss.windows.flattop(self.win_size)
         self.taylor = ss.windows.taylor(self.win_size)
+        self.kaiser = ss.windows.kaiser(self.win_size, 8.0)
 
         return {
             'hamming': self.hamming,
@@ -96,7 +97,8 @@ class window:
             'blackman': self.blackman,
             'bartlett': self.bartlett,
             'flattop': self.flattop,
-            'taylor': self.taylor
+            'taylor': self.taylor,
+            'kaiser': self.kaiser
         }
 
 
@@ -114,6 +116,26 @@ class taylor_window:
             'periodic': ss.windows.taylor(M, sym=False),
             'nbar1': ss.windows.taylor(M, nbar=1),
             'nbar31_sll100': ss.windows.taylor(M, nbar=31, sll=100),
+        }
+
+
+class kaiser_window:
+    def __init__(self, dtype: str, size: List[int]):
+        self.win_size = size[0]
+
+    def run(self) -> Dict[str, np.array]:
+        M = self.win_size
+
+        # MatX evaluates I0 from its power series below 12 (float) or 24 (double) and from its asymptotic
+        # expansion above, so the betas cover both parts in both precisions. I0(120) overflows a float.
+        return {
+            'beta0': ss.windows.kaiser(M, 0.0),
+            'beta5': ss.windows.kaiser(M, 5.0),
+            'beta8': ss.windows.kaiser(M, 8.0),
+            'beta14': ss.windows.kaiser(M, 14.0),
+            'beta30': ss.windows.kaiser(M, 30.0),
+            'beta120': ss.windows.kaiser(M, 120.0),
+            'periodic': ss.windows.kaiser(M, 8.0, sym=False),
         }
 
 

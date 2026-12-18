@@ -144,6 +144,7 @@ existing operators do not implicitly become distributed operations.
    "isclose", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise comparison expression."
    "isinf", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise predicate expression."
    "isnan", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise predicate expression."
+   "kaiser", "|yes|", "|yes|", "|yes|", "|no|", "Window generator expression."
    "kron", "|yes|", "|yes|", "|yes|", "|no|", "Kronecker product uses matmul-style support where possible; host requires CPU BLAS support for library-backed paths and JIT follows MathDx BLAS limits."
    "lcollapse", "|yes|", "|yes|", "|yes|", "|no|", "View expression."
    "legendre", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise polynomial expression."

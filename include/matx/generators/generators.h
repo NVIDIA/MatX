@@ -41,6 +41,7 @@
 #include "matx/generators/flattop.h"
 #include "matx/generators/hamming.h"
 #include "matx/generators/hanning.h"
+#include "matx/generators/kaiser.h"
 #include "matx/generators/linspace.h"
 #include "matx/generators/logspace.h"
 #include "matx/generators/meshgrid.h"

@@ -39,6 +39,7 @@
 #include <cuda/barrier>
 #include "matx/core/defines.h"
 #include "matx/core/type_utils_both.h"
+#include "matx/core/bessel.h"
 #include "matx/core/vector.h"
 //#include "matx/operators/scalar_internal.h"
 #include "matx/operators/scalar_ops.h"
