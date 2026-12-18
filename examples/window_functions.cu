@@ -80,6 +80,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
   // nbar is chosen so that nbar >= 2*A^2 + 0.5 with A = acosh(10^(sll/20)) / pi, which keeps each taper monotonic
   add_window("Taylor (nbar = 4, sll = 30 dB)", taylor<0>({win_len}, {.nbar = 4, .sll = 30}));
   add_window("Taylor (nbar = 9, sll = 50 dB)", taylor<0>({win_len}, {.nbar = 9, .sll = 50}));
+  add_window("Kaiser (beta = 6)", kaiser<0>({win_len}, 6.0));
+  add_window("Kaiser (beta = 8.6)", kaiser<0>({win_len}, 8.6));
 
   // Gather the windows into the rows of one tensor so the FFT and reductions below run batched
   const index_t num_windows = static_cast<index_t>(names.size());
