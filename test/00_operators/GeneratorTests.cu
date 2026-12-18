@@ -413,16 +413,36 @@ TYPED_TEST(KaiserWindowTests, ExtremeBeta)
   constexpr bool is_double = cuda::std::is_same_v<TestType, double>;
 
   // Very large betas, up to the largest the window type accepts: the center sample is exactly 1, and every other
-  // sample is far below the smallest subnormal number, so it is exactly 0
-  {
-    const index_t win_size = 101;
+  // sample is far below the smallest subnormal number, so it is exactly 0. In the longer window, sqrt(1 - r^2) rounds
+  // to 1 next to the center (in float, 8191 * 8193 rounds to 8192^2), but those samples must still be 0.
+  for (const index_t win_size : {index_t{101}, index_t{16385}}) {
     auto ov = make_tensor<TestType>({win_size});
     for (const double beta : {is_double ? 1e308 : 1e38, static_cast<double>(std::numeric_limits<TestType>::max())}) {
       (ov = kaiser<0, TestType>({win_size}, beta)).run(exec);
       exec.sync();
       for (index_t i = 0; i < win_size; i++) {
-        EXPECT_EQ(ov(i), i == win_size / 2 ? TestType(1) : TestType(0)) << "beta " << beta << ", sample " << i;
+        EXPECT_EQ(ov(i), i == win_size / 2 ? TestType(1) : TestType(0))
+            << "size " << win_size << ", beta " << beta << ", sample " << i;
       }
+    }
+  }
+
+  // Next to the center of a long window, sqrt(1 - r^2) is within a few epsilons of 1, while beta (1 - sqrt(1 - r^2))
+  // is near 1, so these samples are far from both 0 and 1. The references are high-precision values of
+  // I0(beta sqrt(1 - r^2)) / I0(beta).
+  {
+    const index_t win_size = 16385;
+    const double beta = 1e8;
+    const index_t idx[] = {8190, 8191};
+    const double refs[] = {5.07810376708717930007e-2, 4.74706738263470930391e-1};
+    const double eps = static_cast<double>(std::numeric_limits<TestType>::epsilon());
+    auto ov = make_tensor<TestType>({win_size});
+    (ov = kaiser<0, TestType>({win_size}, beta)).run(exec);
+    exec.sync();
+    EXPECT_EQ(ov(win_size / 2), TestType(1));
+    for (int i = 0; i < 2; i++) {
+      EXPECT_NEAR(static_cast<double>(ov(idx[i])), refs[i], 16.0 * eps * refs[i]) << "sample " << idx[i];
+      EXPECT_EQ(ov(idx[i]), ov(win_size - 1 - idx[i])) << "sample " << idx[i];
     }
   }
 

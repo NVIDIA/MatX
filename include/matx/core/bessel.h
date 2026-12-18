@@ -101,8 +101,9 @@ __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ T KaiserWindowNorm(T beta)
 /**
  * Sample idx of a symmetric Kaiser window of len >= 2 points, I0(beta s) / I0(beta) with
  * s = sqrt(1 - r^2) = 2 sqrt(idx (len - 1 - idx)) / (len - 1) and r = 2 idx / (len - 1) - 1. norm is
- * KaiserWindowNorm(beta). s depends on idx only through the symmetric product idx (len - 1 - idx), so the window
- * is exactly symmetric, and at the center (odd len) s is exactly 1, so the sample is exactly 1.
+ * KaiserWindowNorm(beta). s depends on idx only through the symmetric product idx (len - 1 - idx) and r only
+ * through its square, so the window is exactly symmetric. At the center (odd len), s is exactly 1 and r is 0, so
+ * the sample is exactly 1.
  */
 template <typename T>
 __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ T KaiserWindowSample(index_t idx, index_t len, T beta, T norm)
@@ -115,11 +116,15 @@ __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ T KaiserWindowSample(index_t idx, 
   // I0(a) / I0(beta) = m e^d / [e^{-beta} I0(beta)], with m = I0(a), d = -beta when a < BesselI0Split<T> and
   // m = e^{-a} I0(a), d = a - beta otherwise. m / norm stays finite. e^d is applied last, as e^{d/2} twice: e^{d/2}
   // is a normal number whenever the sample is representable, so a sample in the subnormal range loses precision only
-  // in the final multiply instead of flushing to zero when e^d alone underflows. At the center, d = 0 and the sample
-  // is exactly 1.
+  // in the final multiply instead of flushing to zero when e^d alone underflows.
   const bool series = a < BesselI0Split<T>;
   const T m = series ? BesselI0Series(a) : BesselI0eAsymptotic(a);
-  const T e = cuda::std::exp(T(0.5) * (series ? -beta : a - beta));
+  // a - beta = -beta (1 - s) = -beta r^2 / (1 + s), computed from the distance r to the center. Near the center of a
+  // long window s rounds to 1 or within a few epsilons of it, so a - beta itself would keep none of the digits of
+  // 1 - s, which beta can scale far above 1.
+  const T r = static_cast<T>(2 * idx - (len - 1)) / static_cast<T>(len - 1);
+  const T d = series ? -beta : -beta * (r * r / (T(1) + s));
+  const T e = cuda::std::exp(T(0.5) * d);
   return m / norm * e * e;
 }
 
