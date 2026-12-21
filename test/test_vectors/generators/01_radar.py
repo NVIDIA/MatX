@@ -7,7 +7,6 @@ from numpy import random
 import math
 import os
 import matx_common
-import cupy as cp
 from typing import Dict, List
 
 
@@ -134,6 +133,7 @@ class ambgfun:
         os.environ['CUPY_CACHE_DIR'] = "/tmp"
 
     def run(self):
+        import cupy as cp
         siglen = self.size[0]
         x = matx_common.randn_ndarray((siglen,), self.dtype)
         y = None
