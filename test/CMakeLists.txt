@@ -13,6 +13,7 @@ set (test_sources
     00_misc/FloatFloatTests.cu
     00_misc/GridDimTests.cu
     00_misc/HalfComplexTests.cu
+    00_misc/HalfTests.cu
     00_misc/ProfilingTests.cu
     00_misc/PropertyTests.cu
     00_misc/TensorAccessorTests.cu
