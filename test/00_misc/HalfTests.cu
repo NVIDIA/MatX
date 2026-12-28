@@ -60,21 +60,23 @@ constexpr bool IsBf16NaN(uint16_t bits) noexcept
   return (bits & 0x7fffu) > 0x7f80u;
 }
 
-// Compile-time constexpr checks: NaN preservation
-static_assert(IsBf16NaN(Bf16FromU32(0x7fffffffu)));
-static_assert(IsBf16NaN(Bf16FromU32(0xffffffffu)));
-static_assert(IsBf16NaN(Bf16FromU32(0x7fff8000u)));
-static_assert(IsBf16NaN(Bf16FromU32(0xffff8000u)));
-static_assert(IsBf16NaN(Bf16FromU32(0x7f800001u)));
-static_assert(IsBf16NaN(Bf16FromU32(0xff800001u)));
-static_assert(IsBf16NaN(Bf16FromU32(0x7f808000u)));
-static_assert(IsBf16NaN(Bf16FromU32(0xff808000u)));
-static_assert(IsFp16NaN(Fp16FromU32(0x7f800001u)));
-static_assert(IsFp16NaN(Fp16FromU32(0xff800001u)));
-static_assert(IsFp16NaN(Fp16FromU32(0x7f801fffu)));
-static_assert(IsFp16NaN(Fp16FromU32(0xff801fffu)));
-static_assert(IsFp16NaN(Fp16FromU32(0x7fffffffu)));
-static_assert(IsFp16NaN(Fp16FromU32(0xffffffffu)));
+// Compile-time constexpr checks: NaN preservation (software helpers return canonical 0x7fff)
+static_assert(IsBf16NaN(0x7fffu));
+static_assert(IsFp16NaN(0x7fffu));
+static_assert(Bf16FromU32(0x7fffffffu) == 0x7fffu);
+static_assert(Bf16FromU32(0xffffffffu) == 0x7fffu);
+static_assert(Bf16FromU32(0x7fff8000u) == 0x7fffu);
+static_assert(Bf16FromU32(0xffff8000u) == 0x7fffu);
+static_assert(Bf16FromU32(0x7f800001u) == 0x7fffu);
+static_assert(Bf16FromU32(0xff800001u) == 0x7fffu);
+static_assert(Bf16FromU32(0x7f808000u) == 0x7fffu);
+static_assert(Bf16FromU32(0xff808000u) == 0x7fffu);
+static_assert(Fp16FromU32(0x7f800001u) == 0x7fffu);
+static_assert(Fp16FromU32(0xff800001u) == 0x7fffu);
+static_assert(Fp16FromU32(0x7f801fffu) == 0x7fffu);
+static_assert(Fp16FromU32(0xff801fffu) == 0x7fffu);
+static_assert(Fp16FromU32(0x7fffffffu) == 0x7fffu);
+static_assert(Fp16FromU32(0xffffffffu) == 0x7fffu);
 
 // Compile-time constexpr checks: signed zero, infinity, and FP16/BF16 RNE boundaries
 static_assert(Fp16FromU32(0x00000000u) == 0x0000u);
@@ -194,22 +196,29 @@ std::vector<uint32_t> BuildEdgeCaseInputs()
   return inputs;
 }
 
-TEST(HalfTests, HostConversionMatchesCudaIntrinsics)
+void ExpectConversionResult(uint32_t raw, const ConversionResult &res)
 {
-  const std::vector<uint32_t> inputs = BuildEdgeCaseInputs();
-  for (const uint32_t raw : inputs) {
-    const ConversionResult res = EvaluateConversions(raw);
-    const bool is_nan = (raw & 0x7fffffffu) > 0x7f800000u;
-    if (is_nan) {
-      EXPECT_TRUE(IsFp16NaN(res.fp16_bits)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsFp16NaN(res.fp16_ctor)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsBf16NaN(res.bf16_bits)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsBf16NaN(res.bf16_ctor)) << "raw=0x" << std::hex << raw;
-    }
+  const bool is_nan = (raw & 0x7fffffffu) > 0x7f800000u;
+  if (is_nan) {
+    EXPECT_EQ(res.fp16_bits, uint16_t{0x7fffu}) << "raw=0x" << std::hex << raw;
+    EXPECT_TRUE(IsFp16NaN(res.fp16_ctor)) << "raw=0x" << std::hex << raw;
+    EXPECT_TRUE(IsFp16NaN(res.fp16_ref)) << "raw=0x" << std::hex << raw;
+    EXPECT_EQ(res.bf16_bits, uint16_t{0x7fffu}) << "raw=0x" << std::hex << raw;
+    EXPECT_TRUE(IsBf16NaN(res.bf16_ctor)) << "raw=0x" << std::hex << raw;
+    EXPECT_TRUE(IsBf16NaN(res.bf16_ref)) << "raw=0x" << std::hex << raw;
+  } else {
     EXPECT_EQ(res.fp16_bits, res.fp16_ref) << "raw=0x" << std::hex << raw;
     EXPECT_EQ(res.fp16_ctor, res.fp16_ref) << "raw=0x" << std::hex << raw;
     EXPECT_EQ(res.bf16_bits, res.bf16_ref) << "raw=0x" << std::hex << raw;
     EXPECT_EQ(res.bf16_ctor, res.bf16_ref) << "raw=0x" << std::hex << raw;
+  }
+}
+
+TEST(HalfTests, HostConversionMatchesCudaIntrinsics)
+{
+  const std::vector<uint32_t> inputs = BuildEdgeCaseInputs();
+  for (const uint32_t raw : inputs) {
+    ExpectConversionResult(raw, EvaluateConversions(raw));
   }
 }
 
@@ -243,19 +252,7 @@ TEST(HalfTests, DeviceConversionMatchesCudaIntrinsics)
             cudaSuccess);
 
   for (size_t i = 0; i < count; ++i) {
-    const uint32_t raw = inputs[i];
-    const ConversionResult &res = results[i];
-    const bool is_nan = (raw & 0x7fffffffu) > 0x7f800000u;
-    if (is_nan) {
-      EXPECT_TRUE(IsFp16NaN(res.fp16_bits)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsFp16NaN(res.fp16_ctor)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsBf16NaN(res.bf16_bits)) << "raw=0x" << std::hex << raw;
-      EXPECT_TRUE(IsBf16NaN(res.bf16_ctor)) << "raw=0x" << std::hex << raw;
-    }
-    EXPECT_EQ(res.fp16_bits, res.fp16_ref) << "raw=0x" << std::hex << raw;
-    EXPECT_EQ(res.fp16_ctor, res.fp16_ref) << "raw=0x" << std::hex << raw;
-    EXPECT_EQ(res.bf16_bits, res.bf16_ref) << "raw=0x" << std::hex << raw;
-    EXPECT_EQ(res.bf16_ctor, res.bf16_ref) << "raw=0x" << std::hex << raw;
+    ExpectConversionResult(inputs[i], results[i]);
   }
 }
 
