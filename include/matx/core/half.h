@@ -55,33 +55,35 @@ namespace detail {
  */
 constexpr __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ uint16_t float_to_fp16_bits(float f) {
   // Use bit_cast for constexpr context
-  uint32_t bits = cuda::std::bit_cast<uint32_t>(f);
-  
-  uint32_t sign = (bits >> 16) & 0x8000;
-  int32_t exponent = static_cast<int32_t>(((bits >> 23) & 0xff)) - 127 + 15;
-  uint32_t mantissa = (bits >> 13) & 0x3ff;
-  
-  // Handle special cases
-  if (exponent <= 0) {
-    // Subnormal or zero
-    if (exponent < -10) {
-      // Too small, flush to zero
-      return static_cast<uint16_t>(sign);
-    }
-    // Subnormal
-    mantissa = (mantissa | 0x400) >> (1 - exponent);
-    return static_cast<uint16_t>(sign | mantissa);
-  } else if (exponent >= 0x1f) {
-    // Overflow to infinity or NaN
-    if (exponent == 0x1f + (127 - 15) && mantissa != 0) {
-      // NaN
-      return static_cast<uint16_t>(sign | 0x7e00 | (mantissa != 0 ? 0x200 : 0));
-    }
-    // Infinity
-    return static_cast<uint16_t>(sign | 0x7c00);
+  const uint32_t bits = cuda::std::bit_cast<uint32_t>(f);
+  const uint32_t sign = (bits >> 16) & 0x8000u;
+  const uint32_t abs_bits = bits & 0x7fffffffu;
+
+  // Fast path: finite values that round to normal FP16 (0x38800000 <= abs_bits < 0x477ff000)
+  if ((abs_bits - 0x38800000u) < 0x0efff000u) {
+    const uint32_t u = abs_bits - 0x38000000u;
+    const uint32_t round_bias = 0x0fffu + ((u >> 13) & 1u);
+    return static_cast<uint16_t>(sign | ((u + round_bias) >> 13));
   }
-  
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) | mantissa);
+
+  // Overflow to infinity, infinity, or NaN
+  if (abs_bits >= 0x477ff000u) {
+    if (abs_bits > 0x7f800000u) {
+      return static_cast<uint16_t>(0x7fffu);
+    }
+    return static_cast<uint16_t>(sign | 0x7c00u);
+  }
+
+  // Underflow to signed zero (2^-25 ties to even 0)
+  if (abs_bits <= 0x33000000u) {
+    return static_cast<uint16_t>(sign);
+  }
+
+  // Subnormal (0x33000000 < abs_bits < 0x38800000, shift in [14, 24])
+  const uint32_t shift = 126u - (abs_bits >> 23);
+  const uint32_t sig = (abs_bits & 0x007fffffu) | 0x00800000u;
+  const uint32_t round_bias = ((1u << (shift - 1u)) - 1u) + ((sig >> shift) & 1u);
+  return static_cast<uint16_t>(sign | ((sig + round_bias) >> shift));
 }
 
 /**
@@ -91,16 +93,11 @@ constexpr __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ uint16_t float_to_fp16_b
  * @return uint16_t BF16 bit representation (top 16 bits of float)
  */
 constexpr __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ uint16_t float_to_bf16_bits(float f) {
-  // BF16 is just the top 16 bits of a float32
-  // With rounding to nearest even
-  uint32_t bits = cuda::std::bit_cast<uint32_t>(f);
-  
-  // Round to nearest even
-  uint32_t rounding_bias = 0x00007FFF + ((bits >> 16) & 1);
-  bits += rounding_bias;
-  uint16_t result = static_cast<uint16_t>(bits >> 16);
-  
-  return result;
+  // BF16 is the top 16 bits of float32 with round-to-nearest-even and canonical NaN
+  const uint32_t bits = cuda::std::bit_cast<uint32_t>(f);
+  const uint32_t rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
+  const uint16_t rounded = static_cast<uint16_t>((bits + rounding_bias) >> 16);
+  return ((bits & 0x7fffffffu) > 0x7f800000u) ? static_cast<uint16_t>(0x7fffu) : rounded;
 }
 
 /**
@@ -113,8 +110,18 @@ constexpr __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ uint16_t float_to_bf16_b
 template <typename T>
 constexpr __MATX_HOST__ __MATX_DEVICE__ __MATX_INLINE__ T float_to_half_constexpr(float f) {
   if constexpr (cuda::std::is_same_v<T, __half>) {
+#if defined(__CUDA_ARCH__)
+    if (!cuda::std::is_constant_evaluated()) {
+      return __float2half_rn(f);
+    }
+#endif
     return cuda::std::bit_cast<__half>(float_to_fp16_bits(f));
   } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (!cuda::std::is_constant_evaluated()) {
+      return __float2bfloat16_rn(f);
+    }
+#endif
     return cuda::std::bit_cast<__nv_bfloat16>(float_to_bf16_bits(f));
   }
 }
