@@ -44,6 +44,7 @@
 #include "matx/core/tensor_desc.h"
 #include "matx/core/type_utils.h"
 #include "matx/core/tensor_utils.h"
+#include "matx/operators/base_operator.h"
 #include "matx/operators/set.h"
 #include "matx/core/sparse_tensor_format.h"
 #include "matx/core/utils.h"
@@ -1502,34 +1503,30 @@ MATX_IGNORE_WARNING_POP_GCC
         static_assert(cuda::std::is_same_v<remove_cvref_t<InType>, detail::AliasedMemoryQueryInput>,
                       "ALIASED_MEMORY capability requires AliasedMemoryQueryInput");
 
-        // Rank 0 (scalars) don't need aliasing checks
-        if constexpr (Rank() == 0) {
+        if constexpr (is_sparse_data_v<TensorData>) {
           return false;
         }
-        else if constexpr (is_sparse_data_v<TensorData>) {
-          return false;
+        else if constexpr (Rank() == 0) {
+          // A broadcast scalar can be read again after the destination overwrites it.
+          const auto *scalar = Data();
+          return scalar != nullptr && scalar < in.end_ptr && in.start_ptr < scalar + 1;
         }
         else {
           // Matching endpoints alone do not establish matching element mappings.
           // Concrete destinations also provide shape and stride metadata so safe
           // in-place operations on strided views can be recognized.
 
-          // Get address of first element using operator()(0, 0, ...)
-          auto get_first = [this]<size_t... Is>(cuda::std::index_sequence<Is...>) {
-            return &(const_cast<tensor_impl_t*>(this)->operator()(static_cast<index_t>(Is*0)...));
-          };
-          void* tensor_start = static_cast<void*>(const_cast<T*>(get_first(cuda::std::make_index_sequence<Rank()>{})));
-
-          // Get address of last element using operator()(Size(0)-1, Size(1)-1, ...)
-          auto get_last = [this]<size_t... Is>(cuda::std::index_sequence<Is...>) {
-            return &(const_cast<tensor_impl_t*>(this)->operator()(static_cast<index_t>(Size(Is)-1)...));
-          };
-          void* tensor_end = static_cast<void*>(static_cast<char*>(static_cast<void*>(const_cast<T*>(get_last(cuda::std::make_index_sequence<Rank()>{})))) + sizeof(T));
+          const auto range = detail::get_memory_range(*this, in.is_prerun);
+          const auto tensor_start = range.start_ptr;
+          const auto tensor_end = range.end_ptr;
+          if (tensor_start == nullptr) {
+            return false;
+          }
 
           bool complete_overlap = tensor_start == in.start_ptr && tensor_end == in.end_ptr;
           if (complete_overlap) {
             MATX_LOG_TRACE("Complete overlap of tensors. Contiguous: {}", IsContiguous());
-            if (in.permutes_input_output) {
+            if (in.permutes_input_output || in.is_planar != range.is_planar) {
               return true;
             }
             if (in.view == nullptr) {

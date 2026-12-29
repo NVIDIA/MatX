@@ -56,22 +56,38 @@ namespace matx
       if constexpr ((is_tensor_view_v<T> || is_matx_op_lvalue<T>()) && T::Rank() > 0) {
         using value_type = typename T::value_type;
 
-        // Get address of first element using operator()(0, 0, ...)
-        auto get_first = [&lval]<size_t... Is>(cuda::std::index_sequence<Is...>) {
-          return &(const_cast<T&>(lval)(static_cast<index_t>(Is*0)...));
-        };
-        auto* start = static_cast<void*>(const_cast<value_type*>(get_first(cuda::std::make_index_sequence<T::Rank()>{})));
-
-        // Get address of last element using operator()(Size(0)-1, Size(1)-1, ...)
-        auto get_last = [&lval]<size_t... Is>(cuda::std::index_sequence<Is...>) {
-          return &(const_cast<T&>(lval)(static_cast<index_t>(lval.Size(Is)-1)...));
-        };
-        auto* end = static_cast<void*>(const_cast<value_type*>(get_last(cuda::std::make_index_sequence<T::Rank()>{})) + 1);
-
-        AliasedMemoryQueryInput query{false, is_prerun, start, end};
+        AliasedMemoryQueryInput query{false, is_prerun, nullptr, nullptr};
         if constexpr (is_tensor_view_v<T>) {
+          auto *data = const_cast<remove_cvref_t<value_type> *>(lval.Data());
+          if (data == nullptr) {
+            return query;
+          }
+          // Each reversed dimension extends the range below Data().
+          const int rank = detail::get_runtime_rank(lval);
+          int64_t first = 0, last = 0;
+          for (int dim = 0; dim < rank; ++dim) {
+            if (lval.Size(dim) == 0) {
+              return query;
+            }
+            const int64_t span = static_cast<int64_t>(lval.Stride(dim)) * (lval.Size(dim) - 1);
+            if (span < 0) {
+              first += span;
+            } else {
+              last += span;
+            }
+          }
+          if constexpr (is_planar_complex_v<value_type>) {
+            // Strides count scalars. The imaginary plane follows the real plane.
+            auto *base = reinterpret_cast<typename value_type::value_type *>(data);
+            query.start_ptr = base + first;
+            query.end_ptr = base + lval.TotalSize() + last + 1;
+            query.is_planar = true;
+          } else {
+            query.start_ptr = data + first;
+            query.end_ptr = data + last + 1;
+          }
           query.view = &lval;
-          query.rank = T::Rank();
+          query.rank = rank;
           query.element_bytes = sizeof(value_type);
           query.size = [](const void *view, int dim) -> index_t {
             return static_cast<index_t>(static_cast<const T *>(view)->Size(dim));
@@ -79,6 +95,15 @@ namespace matx
           query.stride = [](const void *view, int dim) -> int64_t {
             return static_cast<const T *>(view)->Stride(dim);
           };
+        } else {
+          auto get_first = [&lval]<size_t... Is>(cuda::std::index_sequence<Is...>) {
+            return &(const_cast<T&>(lval)(static_cast<index_t>(Is*0)...));
+          };
+          auto get_last = [&lval]<size_t... Is>(cuda::std::index_sequence<Is...>) {
+            return &(const_cast<T&>(lval)(static_cast<index_t>(lval.Size(Is)-1)...));
+          };
+          query.start_ptr = const_cast<value_type*>(get_first(cuda::std::make_index_sequence<T::Rank()>{}));
+          query.end_ptr = const_cast<value_type*>(get_last(cuda::std::make_index_sequence<T::Rank()>{})) + 1;
         }
         return query;
       }

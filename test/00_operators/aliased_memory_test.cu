@@ -499,6 +499,50 @@ TYPED_TEST(OperatorTestsComplexNonHalfTypesAllExecs, DroppedDimensionIFFT)
   MATX_EXIT_HANDLER();
 }
 
+TEST(AliasedMemoryLayoutTests, PlanarComplexStorage)
+{
+  MATX_ENTER_HANDLER();
+  auto check = [](auto planar_tag) {
+    using Planar = decltype(planar_tag);
+    using Scalar = typename Planar::value_type;
+    using Interleaved = detail::complex_from_scalar_t<Scalar>;
+    auto planar = make_tensor<Planar>({8});
+    auto *base = reinterpret_cast<Scalar *>(planar.Data());
+    auto imag_plane = make_tensor(base + 8, {8});
+    auto interleaved = make_tensor(reinterpret_cast<Interleaved *>(base), {8});
+
+    EXPECT_FALSE(detail::check_aliased_memory(planar, planar, true));
+    EXPECT_TRUE(detail::check_aliased_memory(planar, imag_plane, true));
+    EXPECT_TRUE(detail::check_aliased_memory(imag_plane, planar, true));
+    // The byte ranges match, but the element mappings differ.
+    EXPECT_TRUE(detail::check_aliased_memory(planar, interleaved, true));
+    EXPECT_TRUE(detail::check_aliased_memory(interleaved, planar, true));
+  };
+  check(matxFp16ComplexPlanar{});
+  check(matxBf16ComplexPlanar{});
+  MATX_EXIT_HANDLER();
+}
+
+TEST(AliasedMemoryLayoutTests, ReversedRowsAndBroadcastScalars)
+{
+  auto storage = make_tensor<float>({10});
+  const index_t shape[] = {2, 2};
+  const offset_t strides[] = {-4, 1};
+  // Logical rows occupy [6, 8) and [2, 4). Neither logical endpoint
+  // describes the outer bound of the view.
+  auto rows = make_tensor<float>(storage.Data() + 6, shape, strides);
+  auto low = slice(storage, {2}, {4});
+  auto high = slice(storage, {6}, {8});
+  auto after = slice(storage, {8}, {10});
+  EXPECT_TRUE(detail::check_aliased_memory(low, rows, true));
+  EXPECT_TRUE(detail::check_aliased_memory(rows, high, true));
+  EXPECT_FALSE(detail::check_aliased_memory(rows, after, true));
+
+  auto gain = make_tensor(low.Data(), cuda::std::array<index_t, 0>{});
+  EXPECT_TRUE(detail::check_aliased_memory(rows, gain, true));
+  EXPECT_FALSE(detail::check_aliased_memory(high, gain, true));
+}
+
 TEST(AliasedMemoryLayoutTests, DifferentMappingsWithIdenticalEndpoints)
 {
   auto storage = make_tensor<float>({16});

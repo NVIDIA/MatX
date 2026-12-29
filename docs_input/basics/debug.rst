@@ -74,9 +74,12 @@ The types of aliasing that can be detected are:
 - Safe element-wise aliasing: (a = a + a) // No aliasing since it's a direct element-wise operation
 - Safe element-wise aliasing: (slice(a, {0}, {5}) = slice(a, {0}, {5}) - slice(a, {0}, {5})) // No aliasing since it's a direct element-wise operation
 - Unsafe element-wise aliasing: (slice(a, {0}, {5}) = slice(a, {3}, {8}) - slice(a, {0}, {5})) // Unsafe since inputs and outputs overlap to different locations
+- Unsafe scalar broadcast: (a = a + slice<0>(a, {0}, {matxDropDim})) // Writing a(0) can overwrite the broadcast scalar before other elements read it
 - Unsafe matrix multiplication: (c = matmul(c, d)) // Unsafe since matmul doesn't allow aliasing on input and output memory
 - Safe FFT: (c = fft(c)) // No aliasing since FFT allows aliasing
 - Safe strided element-wise aliasing: (slice(a, {0}, {6}, {2}) = slice(a, {0}, {6}, {2}) + slice(a, {0}, {6}, {2})) // Matching tensor layouts with distinct element addresses are safe
+
+For concrete tensor views, the overlap check accounts for negative strides on each axis.
 
 Concrete tensor views with identical data pointers, element sizes, shapes, and strides are accepted for in-place element-wise operations when their strides prove
 that elements do not overlap. This includes slices that select a fixed index and drop the last dimension of a contiguous tensor, and IFFT normalization on those

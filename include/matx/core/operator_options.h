@@ -231,6 +231,7 @@ namespace detail {
     decltype(sizeof(0)) element_bytes = 0;
     index_t (*size)(const void *, int) = nullptr;
     int64_t (*stride)(const void *, int) = nullptr;
+    bool is_planar = false;
   };
 
 }
