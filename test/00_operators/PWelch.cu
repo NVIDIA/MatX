@@ -182,6 +182,7 @@ TEST(PWelchOpTest, xin_complex_float)
   auto w = ones<float>({nperseg});
   (Pxx = pwelch(x, w, nperseg, noverlap, nfft)).run(exec);
   // example-end pwelch-test-1
+  MatXUtils::CheckElementType<float>(pwelch(x, w, nperseg, noverlap, nfft));
 
   exec.sync();
 

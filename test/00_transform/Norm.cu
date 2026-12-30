@@ -154,6 +154,22 @@ TYPED_TEST(NormTestFloatTypes, VectorL2)
   this->pb->NumpyToTensorView(this->out_v, "out_v");
   
   auto redOp = vector_norm(this->in_v, NormOrder::L2);
+  if constexpr (std::is_same_v<TestType, float>) {
+    auto input = make_tensor<cuda::std::complex<float>>({2});
+    input(0) = cuda::std::complex<float>{1, 1};
+    input(1) = cuda::std::complex<float>{3, 3};
+    auto norm = vector_norm(input);
+    MatXUtils::CheckElementType<float>(norm);
+    (this->out_v = norm * 1.0f).run(this->exec);
+    this->exec.sync();
+    EXPECT_NEAR(this->out_v(), cuda::std::sqrt(20.0f), 1e-5f);
+
+    auto cast_norm = vector_norm(as_float(ones<int>({2})));
+    MatXUtils::CheckElementType<float>(cast_norm);
+    (this->out_v = cast_norm * 1.0f).run(this->exec);
+    this->exec.sync();
+    EXPECT_NEAR(this->out_v(), cuda::std::sqrt(2.0f), 1e-6f);
+  }
   
   EXPECT_TRUE(redOp.Rank() == this->out_v.Rank());
   for(int i = 0; i < redOp.Rank(); i++) {
@@ -215,6 +231,16 @@ TYPED_TEST(NormTestFloatTypes, MatrixL2)
   this->pb->NumpyToTensorView(this->out_m, "out_m");
   
   auto redOp = matrix_norm(this->in_m, NormOrder::FROB);
+  MatXUtils::CheckElementType<float>(matrix_norm(ones<cuda::std::complex<float>>({2, 2})));
+  if constexpr (std::is_same_v<TestType, double>) {
+    auto input = make_tensor<int>({2, 2});
+    input.SetVals({{1, 1}, {1, 2}});
+    auto norm = matrix_norm(as_double(input), {1, 0});
+    MatXUtils::CheckElementType<double>(norm);
+    (this->out_m = norm * 1.0).run(this->exec);
+    this->exec.sync();
+    EXPECT_NEAR(this->out_m(), cuda::std::sqrt(7.0), 1e-12);
+  }
   
   EXPECT_TRUE(redOp.Rank() == this->out_v.Rank());
   for(int i = 0; i < redOp.Rank(); i++) {

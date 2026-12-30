@@ -193,6 +193,7 @@ TEST(TensorStats, Hist)
   (outv = hist(inv, 0.0f, 12.0f, levels)).run(exec);
   // example-end hist-test-1
   exec.sync();
+  MatXUtils::CheckElementType<int>(hist(inv, 0.0f, 12.0f, levels));
 
   cuda::std::array<int, levels - 1> sol = {1, 5, 0, 3, 0, 0};
   for (index_t i = 0; i < outv.Lsize(); i++) {

@@ -30,11 +30,17 @@ TYPED_TEST(OperatorTestsComplexTypesAllExecs, InterleavedTransform)
     }
   }
 
-  (t2 = interleaved(t2p)).run(exec);
+  auto interleaved_op = interleaved(t2p);
+  MatXUtils::CheckElementType<TestType>(interleaved_op);
+  (t2 = interleaved_op).run(exec);
+  // flatten converts each result to the operand's declared value_type, including in JIT code.
+  auto flat = make_tensor<TestType>({m * k});
+  (flat = flatten(interleaved_op)).run(exec);
   exec.sync();
 
   for (index_t i = 0; i < m; i++) {
     for (index_t j = 0; j < k; j++) {
+      EXPECT_EQ(flat(i * k + j), t2(i, j));
       EXPECT_TRUE(MatXUtils::MatXTypeCompare(t2(i, j).real(), t2p(i, j)));
       EXPECT_TRUE(
           MatXUtils::MatXTypeCompare(t2(i, j).imag(), t2p(i + t2.Size(0), j)));

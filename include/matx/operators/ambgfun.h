@@ -52,13 +52,14 @@ namespace matx
         AMBGFunCutType_t cut_;
         float cut_val_;
         cuda::std::array<index_t, 2> out_dims_;
-        mutable detail::tensor_impl_t<typename remove_cvref_t<OpX>::value_type, 2> tmp_out_;
-        mutable typename remove_cvref_t<OpX>::value_type *ptr = nullptr;
+        using out_type = typename inner_op_type_t<typename remove_cvref_t<OpX>::value_type>::type;
+        mutable detail::tensor_impl_t<out_type, 2> tmp_out_;
+        mutable out_type *ptr = nullptr;
         mutable uint8_t lifecycle_depth_ = 0;
 
       public:
         using matxop = bool;
-        using value_type = typename OpX::value_type;
+        using value_type = out_type;
         using matx_transform_op = bool;
         using ambgfun_xform_op = bool;
 

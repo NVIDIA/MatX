@@ -35,6 +35,7 @@
 
 #include "matx/core/type_utils.h"
 #include "matx/operators/base_operator.h"
+#include "matx/transforms/matmul/matmul_common.h"
 #include "matx/transforms/outer.h"
 #include <cuda/std/__algorithm/max.h>
 
@@ -51,13 +52,14 @@ namespace matx
         float beta_;
         static constexpr int RANK = cuda::std::max(remove_cvref_t<OpA>::Rank(), remove_cvref_t<OpB>::Rank()) + 1;
         cuda::std::array<index_t, RANK> out_dims_;
-        mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, RANK> tmp_out_;
-        mutable typename remove_cvref_t<OpA>::value_type *ptr = nullptr;
+        using out_type = matmul_output_t<OpA, OpB>;
+        mutable detail::tensor_impl_t<out_type, RANK> tmp_out_;
+        mutable out_type *ptr = nullptr;
         mutable uint8_t lifecycle_depth_ = 0;
 
       public:
         using matxop = bool;
-        using value_type = typename OpA::value_type;
+        using value_type = out_type;
         using matx_transform_op = bool;
         using outer_xform_op = bool;
 

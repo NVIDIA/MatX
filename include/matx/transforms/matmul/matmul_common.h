@@ -32,9 +32,17 @@
 
 #pragma once
 
+#include "matx/core/type_utils.h"
+
 namespace matx {
 
 namespace detail {
+
+// Preserve the left operand's type unless only the right operand is complex.
+template <typename A, typename B>
+using matmul_output_t = cuda::std::conditional_t<
+    !is_complex_v<typename A::value_type> && is_complex_v<typename B::value_type>,
+    typename B::value_type, typename A::value_type>;
 
 union MatMulScaleType_t {
   float f32;

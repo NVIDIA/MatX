@@ -32,6 +32,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include "matx.h"
+#include "test_types.h"
 #include "gtest/gtest.h"
 
 #include <cmath>
@@ -265,6 +266,11 @@ TEST(DistributedTensor, PointwiseCopyAndMaterialize) {
   for (index_t i = 0; i < regular.Size(0); ++i) {
     EXPECT_FLOAT_EQ(regular(i), static_cast<float>(3 * i));
   }
+
+  (output = matx::apply(matx::test::ConstOverloadFunctor{}, lhs)).run(executor);
+  (regular = output).run(executor);
+  executor.sync();
+  EXPECT_FLOAT_EQ(regular(0), 2.0f);
 }
 
 TEST(DistributedTensor, WrapsExistingLocalPointers) {

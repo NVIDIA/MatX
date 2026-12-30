@@ -48,16 +48,17 @@ namespace matx
 
       public:
         using matxop = bool;
-        using value_type = typename T1::value_type;
+        using scalar_type = typename T1::value_type;
         using self_type = ComplexInterleavedOp<T1>;
 
         // Propagate dynamic tensor marker through expression tree
         using dynamic_tensor_expr = cuda::std::bool_constant<
           is_dynamic_tensor_v<T1> || is_dynamic_rank_op_v<T1>>;
 
-        using complex_type = cuda::std::conditional_t<is_matx_half_v<value_type>,
-              matxHalfComplex<value_type>,
-              cuda::std::complex<value_type>>;
+        using complex_type = cuda::std::conditional_t<is_matx_half_v<scalar_type>,
+              matxHalfComplex<scalar_type>,
+              cuda::std::complex<scalar_type>>;
+        using value_type = complex_type;
 
 #ifdef MATX_EN_JIT
         struct JIT_Storage {
@@ -85,8 +86,8 @@ namespace matx
           return cuda::std::make_tuple(
             func_name,
             std::format("template <typename T> struct {} {{\n"
-                "  using value_type = typename T::value_type;\n"
                 "  using complex_type = {};\n"
+                "  using value_type = complex_type;\n"
                 "  using matxop = bool;\n"
                 "  constexpr static int Rank_ = {};\n"
                 "  constexpr static cuda::std::array<index_t, Rank_> out_dims_ = {{ {} }};\n"

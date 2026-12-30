@@ -697,6 +697,10 @@ TEST(OperatorTests, Kron)
   exec.sync();
   MATX_TEST_ASSERT_COMPARE(pb, ov2, "rect", 0);
 
+  auto mixed = kron(ones({2, 1}), bv * 0.5);
+  MatXUtils::CheckElementType<double>(mixed);
+  MatXUtils::CheckElementType<cuda::std::complex<float>>(kron(bv, ones<cuda::std::complex<float>>({1, 2})));
+
   MATX_EXIT_HANDLER();
 }
 
@@ -1359,6 +1363,7 @@ TEST(OperatorTests, JITExpressionsInsideIndexRemappingOperators)
   (c25 = reshape(range<0>({10}, 100.0f, 1.0f), {2, 5}) * cuda::std::complex<float>{1.0f, -0.5f}).run(exec);
   exec.sync();
 
+  EXPECT_EQ(CountJITMismatches(flatten(kron(ones({2, 1}), m2 * 0.5)), 0.0), 0);
   EXPECT_EQ(CountJITMismatches(kron(abs(m2), m4), 0.0), 0) << "kron(abs(m2), m4)";
   EXPECT_EQ(CountJITMismatches(kron(m2, abs(m4)), 0.0), 0) << "kron(m2, abs(m4))";
   EXPECT_EQ(CountJITMismatches(kron(abs(m2), abs(m4)), 0.0), 0) << "kron(abs(m2), abs(m4))";
@@ -1578,6 +1583,10 @@ TYPED_TEST(BasicGeneratorTestsNumericNonComplex, Linspace)
   using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
   ExecType exec{};
 
+  // Small integer arithmetic promotes to int before the final conversion, but
+  // we retain the specified short as the final output type.
+  MatXUtils::CheckElementType<short>(linspace<short>(0, 4, 5));
+
   {
     // example-begin linspace-gen-test-1
     index_t count = 100;
@@ -1603,6 +1612,7 @@ TYPED_TEST(BasicGeneratorTestsNumericNonComplex, Linspace)
     // Create a 2D operator with 10 rows and 2 columns with linearly-spaced columns
     auto ls = linspace(starts, stops, count);
     // example-end linspace-gen-test-2
+    MatXUtils::CheckElementType<TestType>(ls);
 
     for (int row = 0; row < ls.Size(0); row++) {
       for (int col = 0; col < ls.Size(1); col++) {

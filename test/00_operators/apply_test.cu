@@ -2,6 +2,7 @@
 #include "matx.h"
 #include "test_types.h"
 #include "utilities.h"
+#include <cuda/std/functional>
 
 using namespace matx;
 using namespace matx::test;
@@ -52,6 +53,23 @@ struct CustomMathFunctor {
   __host__ __device__ auto operator()(T x) const { return x * x + T(2) * x + T(1); }
 };
 
+struct DeviceSquareFunctor {
+  __device__ float operator()(float x) const { return x * x; }
+};
+
+// NVCC requires an extended lambda outside the private Google Test method.
+static void CheckApplyDeviceCallables(tensor_t<float, 1> &out, const tensor_t<float, 1> &in, cudaExecutor &exec)
+{
+  auto increment = [] __device__ (float x) { return x + 1.0f; };
+  (out = matx::apply(increment, matx::apply(increment, in))).run(exec);
+  exec.sync();
+  EXPECT_EQ(out(3), in(3) + 2.0f);
+
+  (out = matx::apply(increment, matx::apply(DeviceSquareFunctor{}, in))).run(exec);
+  exec.sync();
+  EXPECT_EQ(out(3), in(3) * in(3) + 1.0f);
+}
+
 TYPED_TEST(OperatorTestsNumericAllExecsWithoutJIT, ApplyOp)
 {
   MATX_ENTER_HANDLER();
@@ -73,10 +91,23 @@ TYPED_TEST(OperatorTestsNumericAllExecsWithoutJIT, ApplyOp)
     (t_out = matx::apply(SquareFunctor{}, t_in)).run(exec);
     // example-end apply-test-1
     exec.sync();
+    MatXUtils::CheckElementType<float>(matx::apply(ConstOverloadFunctor{}, t_in));
 
     for (index_t i = 0; i < t_in.Size(0); i++) {
       auto expected = t_in(i) * t_in(i);
       ASSERT_TRUE(MatXUtils::MatXTypeCompare(t_out(i), expected));
+    }
+    if constexpr (std::is_same_v<TestType, float>) {
+      auto identity = matx::apply(cuda::std::identity{}, t_in * 3.0f);
+      static_assert(std::is_same_v<decltype(identity(index_t{0})), float>);
+      (t_out = identity).run(exec);
+      exec.sync();
+      for (index_t i = 0; i < t_in.Size(0); ++i) {
+        EXPECT_EQ(t_out(i), t_in(i) * 3.0f);
+      }
+      if constexpr (std::is_same_v<ExecType, cudaExecutor>) {
+        CheckApplyDeviceCallables(t_out, t_in, exec);
+      }
     }
   }
 

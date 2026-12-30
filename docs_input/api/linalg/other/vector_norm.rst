@@ -7,6 +7,9 @@ Compute a norm of a vector. Currently L1 and L2 norms are supported.
 
 The `order` parameter can be either `NormOrder::L1`` or `NormOrder::L2``
 
+Integer inputs require an explicit cast. Use ``vector_norm(as_float(x))``
+for single precision or ``vector_norm(as_double(x))`` for double precision.
+
 .. versionadded:: 0.9.0
 
 .. doxygenfunction:: vector_norm(const Op &op, NormOrder order = NormOrder::NONE)

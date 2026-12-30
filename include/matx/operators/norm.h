@@ -44,14 +44,18 @@ namespace matx
     class NormOp : public BaseOp<NormOp<OpA, NormType>>
     {
       private:
-        using out_type = typename inner_op_type_t<typename remove_cvref_t<OpA>::value_type>::type;
+        using input_type = typename remove_cvref_t<OpA>::value_type;
+        static_assert(!cuda::std::is_integral_v<input_type>,
+            "vector_norm() and matrix_norm() require an explicit cast for integral inputs. "
+            "Use as_float(input) or as_double(input) to choose the precision.");
+        using out_type = typename inner_op_type_t<input_type>::type;
         typename detail::base_type_t<OpA> a_;
         NormOrder order_;
         mutable uint8_t lifecycle_depth_ = 0;
         static constexpr int ORank = cuda::std::is_same_v<NormType, detail::NormTypeVector> ? OpA::Rank() - 1 : OpA::Rank() - 2;
         cuda::std::array<index_t, ORank> out_dims_;
-        mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, ORank> tmp_out_;
-        mutable typename remove_cvref_t<OpA>::value_type *ptr = nullptr;
+        mutable detail::tensor_impl_t<out_type, ORank> tmp_out_;
+        mutable out_type *ptr = nullptr;
 
       public:
         using matxop = bool;
@@ -127,7 +131,7 @@ namespace matx
 
         detail::AllocateTempTensor(tmp_out_, std::forward<Executor>(ex), out_dims_, &ptr);
 
-        Exec(std::make_tuple(tmp_out_), std::forward<Executor>(ex));
+        Exec(cuda::std::make_tuple(tmp_out_), std::forward<Executor>(ex));
       }
 
       template <typename ShapeType, typename Executor>
@@ -228,6 +232,6 @@ namespace matx
                             NormOrder order = NormOrder::NONE) {
     auto perm = detail::getPermuteDims<Op::Rank()>(dims);
     auto permop = permute(op, perm);
-    return detail::NormOp<Op, detail::NormTypeMatrix>(permop, order);
+    return detail::NormOp<decltype(permop), detail::NormTypeMatrix>(permop, order);
   }
 } // end namespace matx

@@ -71,6 +71,21 @@ namespace matx {
  */
 class MatXUtils {
 public:
+  // Check the declared element, scalar read and any nested transform storage
+  // against an independent expected type. An ordinary assignment can hide a conversion.
+  template <typename Expected, typename Op>
+  static void CheckElementType(const Op &op)
+  {
+    static_assert(cuda::std::is_same_v<Expected, typename Op::value_type>);
+    []<size_t... I>(cuda::std::index_sequence<I...>) {
+      using Read = decltype(cuda::std::declval<const Op&>().template operator()<detail::DefaultCapabilities>(
+          static_cast<index_t>(I)...));
+      static_assert(cuda::std::is_same_v<Expected, cuda::std::remove_cvref_t<Read>>);
+    }(cuda::std::make_index_sequence<Op::Rank()>{});
+    if constexpr (requires { op.Data(); }) {
+      static_assert(cuda::std::is_same_v<Expected *, decltype(op.Data())>);
+    }
+  }
 
   /**
    * @brief Compare two types with a specified delta

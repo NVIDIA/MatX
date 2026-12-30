@@ -956,6 +956,14 @@ TYPED_TEST(ChannelizePolyTestDoubleType, MixedPrecision)
   this->pb->NumpyToTensorView(a64, "a");
   this->pb->NumpyToTensorView(f64, "filter_random");
 
+  // Verify that we do not narrow mixed inputs to half, which can happen with direct use
+  // of common_type_t
+  auto taps = make_tensor<matxFp16>({4});
+  auto samples = ones<cuda::std::complex<float>>({8});
+  MatXUtils::CheckElementType<cuda::std::complex<float>>(channelize_poly(samples, taps, 4, 2));
+  MatXUtils::CheckElementType<cuda::std::complex<double>>(channelize_poly(taps, f64, 4, 2));
+  MatXUtils::CheckElementType<matxFp16Complex>(channelize_poly(taps, taps, 4, 2));
+
   // Double precision input, single precision filter
   {
     auto f32 = make_tensor<float>({f_len});

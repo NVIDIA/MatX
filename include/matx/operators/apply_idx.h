@@ -32,9 +32,7 @@
 
 #pragma once
 
-#include "matx/core/type_utils.h"
-#include "matx/operators/base_operator.h"
-#include <format>
+#include "matx/operators/apply.h"
 
 namespace matx
 {
@@ -52,12 +50,12 @@ namespace matx
       public:
         using matxop = bool;
         
-        // Deduce value_type from the lambda function's return type
         using first_op_type = cuda::std::tuple_element_t<0, cuda::std::tuple<Ops...>>;
         static constexpr int RANK = first_op_type::Rank();
-        using value_type = decltype(cuda::std::declval<Func>()(
-            cuda::std::declval<cuda::std::array<index_t, RANK>>(),
-            cuda::std::declval<Ops>()...));
+
+        using value_type = remove_cvref_t<decltype(cuda::std::declval<apply_func_ref_t<Func>>()(
+            cuda::std::declval<cuda::std::array<index_t, RANK>&>(),
+            cuda::std::declval<const base_type_t<Ops>&>()...))>;
         using self_type = ApplyIdxOp<Func, Ops...>;
 
         __MATX_INLINE__ std::string str() const { return "apply_idx()"; }
@@ -74,14 +72,19 @@ namespace matx
           }
         }
 
+        // Only used in unevaluated expressions.
         template <typename CapType, typename... Is>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const
+          requires cuda::std::is_same_v<CapType, ApplyTypeQuery>
+        __MATX_HOST__ __MATX_DEVICE__ value_type operator()(Is...) const;
+
+        template <typename CapType, typename... Is>
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto operator()(Is... indices) const
         {
           return apply_impl<CapType>(cuda::std::index_sequence_for<Ops...>{}, indices...);
         }
 
         template <typename... Is>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto operator()(Is... indices) const
         {
           return this->operator()<DefaultCapabilities>(indices...);
         }
@@ -138,9 +141,9 @@ namespace matx
         cuda::std::tuple<typename detail::base_type_t<Ops>...> ops_;
         cuda::std::array<index_t, first_op_type::Rank()> sizes_;
         
-        // Helper to apply the lambda function with indices and operators
+        // Return by value so references into the local index array are copied before it goes out of scope.
         template <typename CapType, size_t... Is, typename... Indices>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) apply_impl(
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto apply_impl(
             cuda::std::index_sequence<Is...>, Indices... indices) const
         {
           if constexpr (CapType::ept == ElementsPerThread::ONE) {
@@ -152,7 +155,7 @@ namespace matx
             // Deduce the result element type by calling func_ once
             // Note that this path is disabled for now since apply_idx can't swizzle with vectors
             cuda::std::array<index_t, sizeof...(Indices)> idx_array{static_cast<index_t>(indices)...};
-            using result_element_type = decltype(func_(idx_array, cuda::std::get<Is>(ops_)...));
+            using result_element_type = remove_cvref_t<decltype(func_(idx_array, cuda::std::get<Is>(ops_)...))>;
             Vector<result_element_type, static_cast<int>(CapType::ept)> result;
 
             // Adjust the last index to the EPT value. The user's lambda function does not know whether we're

@@ -473,6 +473,16 @@ TYPED_TEST(FFTTestComplexNonHalfTypes, IRFFT1D1024C2R)
 
     (avo = irfft(av)).run(this->exec);
     this->exec.sync();
+    MATX_TEST_ASSERT_COMPARE(this->pb, avo, "a_out", this->thresh);
+
+    // Reload the spectrum because a real inverse can overwrite its input.
+    this->pb->NumpyToTensorView(av, "a_in");
+    // Each nested inverse gets a private spectrum from the scaled expression.
+    using rtype = typename TestType::value_type;
+    auto inverse = irfft(av * rtype{0.5});
+    MatXUtils::CheckElementType<rtype>(inverse);
+    (avo = inverse + inverse).run(this->exec);
+    this->exec.sync();
 
     MATX_TEST_ASSERT_COMPARE(this->pb, avo, "a_out", this->thresh);
   }
@@ -911,10 +921,21 @@ TYPED_TEST(FFTTestComplexTypes, FFT2D16R2C)
     tensor_t<TestType, 2> avo{{fft_dim, fft_dim / 2 + 1}};
     this->pb->NumpyToTensorView(av, "a_in");
 
+    MatXUtils::CheckElementType<TestType>(fft2(av));
+    MatXUtils::CheckElementType<TestType>(rfft2(av));
     (avo = fft2(av)).run(this->exec);
     this->exec.sync();
 
     MATX_TEST_ASSERT_COMPARE(this->pb, avo, "a_out", this->thresh);
+
+    if constexpr (std::is_same_v<rtype, float>) {
+      auto round_trip = irfft2(rfft2(av));
+      MatXUtils::CheckElementType<rtype>(round_trip);
+      auto restored = make_tensor<rtype>({fft_dim, fft_dim});
+      (restored = round_trip * 1.0f).run(this->exec);
+      this->exec.sync();
+      MATX_TEST_ASSERT_COMPARE(this->pb, restored, "a_in", this->thresh);
+    }
   }
   MATX_EXIT_HANDLER();
 }
@@ -1382,7 +1403,6 @@ TYPED_TEST(FFTTestComplexTypes, FFT2D16x32R2C)
   MATX_EXIT_HANDLER();
 }
 
-// Enable once C2R is supported
 TYPED_TEST(FFTTestComplexNonHalfTypes, IRFFT2D16C2R)
 {
   MATX_ENTER_HANDLER();

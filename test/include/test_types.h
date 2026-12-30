@@ -39,6 +39,16 @@
 
 using testing::Types;
 
+namespace matx::test {
+// Test that result type deduction selects the const overload.
+struct ConstOverloadFunctor {
+  template <typename... Args>
+  __host__ __device__ double operator()(Args...) { return 1.0; }
+  template <typename... Args>
+  __host__ __device__ float operator()(Args...) const { return 2.0f; }
+};
+} // namespace matx::test
+
 template <typename T> auto inline GenerateData();
 template <> auto inline GenerateData<bool>() { return true; }
 template <> auto inline GenerateData<matx::matxFp16>()

@@ -37,6 +37,7 @@
 #include "matx/core/utils.h"
 #include "matx/core/distributed_tensor.h"
 #include "matx/operators/base_operator.h"
+#include "matx/transforms/matmul/matmul_common.h"
 #include "matx/core/operator_options.h"
 #include "matx/core/log.h"
 #include "matx/transforms/matmul/matmul_cuda.h"
@@ -66,15 +67,16 @@ namespace matx
         static constexpr int out_rank = cuda::std::max(OpA::Rank(), OpB::Rank());
         cuda::std::array<index_t, out_rank> out_dims_;
         // This should be tensor_impl_t, but need to work around issues with temp types returned in matmul
-        mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, out_rank> tmp_out_;
-        mutable typename remove_cvref_t<OpA>::value_type *ptr = nullptr;
+        using out_type = matmul_output_t<OpA, OpB>;
+        mutable detail::tensor_impl_t<out_type, out_rank> tmp_out_;
+        mutable out_type *ptr = nullptr;
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
         mutable cuBLASDxHelper<typename OpA::value_type> dx_gemm_helper_;
 #endif
 
       public:
         using matxop = bool;
-        using value_type = typename OpA::value_type;
+        using value_type = out_type;
         using matx_transform_op = bool;
         using matmul_xform_op = bool;
         using self_type = MatMulOp<OpA, OpB, PermDims>;
@@ -498,7 +500,7 @@ namespace matx
                                 detail::no_permute_t{});
       };
       return experimental::detail::make_distributed_local_transform<
-          typename remove_cvref_t<OpA>::value_type, 2>(
+          detail::matmul_output_t<OpA, OpB>, 2>(
           std::move(local_matmul), A, B);
     }
     else {

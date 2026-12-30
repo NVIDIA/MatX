@@ -30,6 +30,9 @@ With ``MATX_EN_UNSAFE_ALIAS_DETECTION`` enabled, host and non-JIT CUDA assignmen
 strided tensor layouts whose elements can be proven distinct. This also applies to the normalization step of strided CUDA IFFTs.
 See :doc:`basics/debug` for the alias check's conservative limitations.
 
+With a tensor input, assign ``irfft`` or ``irfft2`` directly to a real tensor before using the result in a larger expression.
+Both cuFFT and FFTW can overwrite the input spectrum. Copy it first if you need to reuse it.
+
 The experimental ``distributedCUDAExecutor`` is intentionally narrower than
 the other executors in this table. It currently supports ``apply`` with
 distributed inputs, distributed-to-distributed copies with identical layouts,
@@ -158,7 +161,7 @@ existing operators do not implicitly become distributed operations.
    "make_conv1d_stream", "|yes|", "|yes|", "|no|", "|no|", "Streaming (segmented) 1D convolution object built on the direct conv1d; host and CUDA executors. The direct method limits the filter to 1024 taps. The streaming object is a stateful driver, not a JIT-fusable expression."
    "make_resample_poly_stream", "|yes|", "|yes|", "|no|", "|no|", "Streaming (segmented) polyphase resampler object; feeds segments through the one-shot resample_poly over a retained history. Host and CUDA executors; the streaming object is a stateful driver, not a JIT-fusable expression."
    "matmul", "|yes|", "|yes|", "|yes|", "|partial|", "Host support requires the CPU BLAS backend and supported floating or complex types. Sparse CUDA SpMM supports rank-2 COO/CSR/CSC; FP16/BF16 require COO or CSR and reject CSC. CUDAJITExecutor support uses cuBLASDx through MathDx for supported runtime shapes, precisions, layouts, and block-size intersections. Experimental distributedCUDAExecutor support is limited to aligned batch sharding with fully local matrix dimensions."
-   "matrix_norm", "|partial|", "|yes|", "|no|", "|no|", "Reduction transform; host execution is available but reductions are not generally parallelized across host threads."
+   "matrix_norm", "|partial|", "|yes|", "|no|", "|no|", "Integer inputs require an explicit cast. Host reductions generally run on one thread."
    "matvec", "|yes|", "|yes|", "|yes|", "|no|", "Host support requires the CPU BLAS backend and supported floating or complex types. CUDAJITExecutor support follows cuBLASDx matmul constraints."
    "max", "|partial|", "|yes|", "|no|", "|no|", "Reduction transform; host execution is available but reductions are not generally parallelized across host threads. Element-wise maximum through binary operators remains JIT-compatible."
    "mean", "|partial|", "|yes|", "|no|", "|no|", "Reduction/statistics transform; host execution is available but reductions are not generally parallelized across host threads."
@@ -226,7 +229,7 @@ existing operators do not implicitly become distributed operations.
    "unwrap", "|yes|", "|yes|", "|yes|", "|no|", "Element-wise/reindex expression."
    "upsample", "|yes|", "|yes|", "|yes|", "|no|", "View/reindex expression."
    "var", "|partial|", "|yes|", "|no|", "|no|", "Reduction/statistics transform; host execution is available but reductions are not generally parallelized across host threads."
-   "vector_norm", "|partial|", "|yes|", "|no|", "|no|", "Reduction transform; host execution is available but reductions are not generally parallelized across host threads."
+   "vector_norm", "|partial|", "|yes|", "|no|", "|no|", "Integer inputs require an explicit cast. Host reductions generally run on one thread."
    "zeros", "|yes|", "|yes|", "|yes|", "|no|", "Generator expression."
    "zipvec", "|yes|", "|yes|", "|yes|", "|no|", "Vector packing expression."
    "arithmetic operators", "|yes|", "|yes|", "|yes|", "|no|", "Includes unary minus and binary ``+``, ``-``, ``*``, ``/``, and ``%`` element-wise operators."
