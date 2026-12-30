@@ -310,6 +310,20 @@ TYPED_TEST(FFTTestComplexNonHalfTypesAllExecs, FFT2Axis)
     }
   }
 
+  // With axes {2, 0}, axis 0 holds the packed spectrum and axis 1 indexes batches.
+  using Real = typename TestType::value_type;
+  auto packed = rfft2(in.RealView(), {2, 0});
+  ASSERT_EQ(packed.Shape(), (cuda::std::array<index_t, 3>{d1 / 2 + 1, d2, d3}));
+  auto round_trip = irfft2(packed, {2, 0});
+  ASSERT_EQ(round_trip.Shape(), in.Shape());
+  auto restored = make_tensor<Real>(in.Shape());
+  (restored = round_trip * Real{1}).run(this->exec);
+  this->exec.sync();
+  const double tol = std::is_same_v<Real, float> ? 1e-5 : 1e-12;
+  for (index_t i = 0; i < restored.TotalSize(); ++i) {
+    ASSERT_NEAR(restored.Data()[i], in.Data()[i].real(), tol) << "flat index " << i;
+  }
+
   // example-begin fft2-1
   // Perform a 2D FFT from 3D tensor "in" into "out1". This is equivalent to performing the FFT
   // on the last two dimension unpermuted.
@@ -929,12 +943,19 @@ TYPED_TEST(FFTTestComplexTypes, FFT2D16R2C)
     MATX_TEST_ASSERT_COMPARE(this->pb, avo, "a_out", this->thresh);
 
     if constexpr (std::is_same_v<rtype, float>) {
-      auto round_trip = irfft2(rfft2(av));
-      MatXUtils::CheckElementType<rtype>(round_trip);
-      auto restored = make_tensor<rtype>({fft_dim, fft_dim});
-      (restored = round_trip * 1.0f).run(this->exec);
-      this->exec.sync();
-      MATX_TEST_ASSERT_COMPARE(this->pb, restored, "a_in", this->thresh);
+      auto check_round_trip = [&](const auto &round_trip) {
+        ASSERT_EQ(round_trip.Shape(), av.Shape());
+        MatXUtils::CheckElementType<rtype>(round_trip);
+        auto restored = make_tensor<rtype>(av.Shape());
+        (restored = round_trip * 1.0f).run(this->exec);
+        this->exec.sync();
+        MATX_TEST_ASSERT_COMPARE(this->pb, restored, "a_in", this->thresh);
+      };
+
+      check_round_trip(irfft2(rfft2(av)));
+      auto spectrum = rfft2(av, {0, 1});
+      ASSERT_EQ(spectrum.Shape(), avo.Shape());
+      check_round_trip(irfft2(spectrum, {0, 1}));
     }
   }
   MATX_EXIT_HANDLER();

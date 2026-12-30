@@ -826,31 +826,14 @@ namespace matx
             out_dims_[r] = a_.Size(r);
           }
 
-          if constexpr (Type == detail::FFTType::C2C) {
+          if constexpr (Type != detail::FFTType::C2C) {
+            // Real transforms pack the spectrum along the last requested axis.
+            int32_t axis = Rank() - 1;
             if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = out_dims_[perm_[0]];
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
+              axis = perm_[Rank() - 1];
             }
-          }
-          else if constexpr (Type == detail::FFTType::R2C) {
-            if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = out_dims_[perm_[0]] / 2 + 1;
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
-            }
-            else {
-              out_dims_[Rank() - 1] = out_dims_[Rank() - 1] / 2 + 1;
-              out_dims_[Rank() - 2] = out_dims_[Rank() - 2];
-            }
-          }
-          else {
-            if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = 2 * (out_dims_[perm_[0]] - 1);
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
-            }
-            else {
-              out_dims_[Rank() - 1] = 2 * (out_dims_[Rank() - 1] - 1);
-              out_dims_[Rank() - 2] = out_dims_[Rank() - 2];
-            }
+            auto &length = out_dims_[axis];
+            length = Type == detail::FFTType::R2C ? length / 2 + 1 : 2 * (length - 1);
           }
 
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
