@@ -55,6 +55,10 @@
 namespace matx
 {
   namespace detail {
+    template <typename T, FFTType Type>
+    using fft_output_t = cuda::std::conditional_t<Type == FFTType::C2R,
+        typename inner_op_type_t<T>::type, typename scalar_to_complex<T>::ctype>;
+
     template <typename OpA, typename PermDims, FFTDirection Direction, FFTType Type>
     class FFTOp : public BaseOp<FFTOp<OpA, PermDims, Direction, Type>>
     {
@@ -65,10 +69,7 @@ namespace matx
         mutable uint8_t lifecycle_depth_ = 0;
         FFTNorm norm_;
         cuda::std::array<index_t, OpA::Rank()> out_dims_;
-        using ttype = cuda::std::conditional_t<is_complex_v<typename OpA::value_type>,
-                                          typename OpA::value_type,
-                                          typename scalar_to_complex<typename OpA::value_type>::ctype>;
-        // This should be tensor_impl_t, but need to work around issues with temp types returned in fft
+        using ttype = fft_output_t<typename OpA::value_type, Type>;
         mutable detail::tensor_impl_t<ttype, OpA::Rank()> tmp_out_;
         mutable ttype *ptr = nullptr;
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
@@ -78,9 +79,7 @@ namespace matx
       public:
         using matxop = bool;
         using input_type = typename OpA::value_type;
-        using value_type = cuda::std::conditional_t<is_complex_v<input_type>,
-          input_type,
-          typename scalar_to_complex<input_type>::ctype>;
+        using value_type = ttype;
         using matx_transform_op = bool;
         using fft_xform_op = bool;
         using can_alias = bool; // FFTs can use same input/output memory
@@ -152,11 +151,8 @@ namespace matx
             // deduce which is correct, so explicitly set the transform size here. For C2C
             // transforms, we do not want to implicitly zero-pad. Users can opt-in to
             // zero-padding by providing the desired padded fft_size_ as a parameter.
-            // For C2R transforms, we do not know the fft size -- it could be either
-            // (N-1)*2 or (N-1)*2+1. If the operator is used such that the output is a
-            // real tensor, then the size will be set to the output tensor length. If we
-            // create a temporary, then this will be a C2C transform and the output length
-            // will match the input length.
+            // A nested C2R transform defaults to the even real length.
+            // Direct assignments can infer an odd length from the destination.
             if constexpr (Type == detail::FFTType::C2C) {
               if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
                 fft_size_ = a.Size(perm_[rt_rank-1]);
@@ -185,7 +181,7 @@ namespace matx
 
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
             dx_fft_helper_.set_fft_size(fft_size_);
-            dx_fft_helper_.set_fft_type(DeduceFFTTransformType<typename scalar_to_complex<typename OpA::value_type>::ctype, value_type>());
+            dx_fft_helper_.set_fft_type(Type);
             dx_fft_helper_.set_direction(Direction);
             dx_fft_helper_.set_method(cuFFTDxMethod::SHARED);
 
@@ -202,7 +198,7 @@ namespace matx
           std::string symbol_name = "JITFFTOp_";
           symbol_name += std::to_string(fft_size_);
           symbol_name += "_T";
-          symbol_name += std::to_string(static_cast<int>(DeduceFFTTransformType<typename scalar_to_complex<typename OpA::value_type>::ctype, value_type>()));
+          symbol_name += std::to_string(static_cast<int>(Type));
           symbol_name += "_D";
           symbol_name += Direction == detail::FFTDirection::FORWARD ? std::string("F") : std::string("B");
           // The input precision and contiguity, normalization, and output shape are also compiled into the generated code
@@ -226,7 +222,7 @@ namespace matx
                  " template <typename OpA> struct " + class_name + "  {\n" +
                  "  using input_type = typename OpA::value_type;\n" +
                  "  using matxop = bool;\n" +
-                 "  using value_type = cuda::std::conditional_t<is_complex_v<input_type>, input_type, typename scalar_to_complex<input_type>::ctype>;\n" +
+                 "  using value_type = " + detail::type_to_string<value_type>() + ";\n" +
                  "  typename detail::inner_storage_or_self_t<detail::base_type_t<OpA>> a_;\n" +
                  "  constexpr static cuda::std::array<index_t, " + std::to_string(actual_rank) + "> out_dims_ = { " +
                  detail::array_to_string(out_dims_, actual_rank) + " };\n" +
@@ -491,6 +487,10 @@ namespace matx
         template <typename ShapeType, typename Executor>
         __MATX_INLINE__ void PreRun([[maybe_unused]] ShapeType &&shape, Executor &&ex) const noexcept
         {
+          static_assert(Type != FFTType::C2R || !is_tensor_view_v<OpA>,
+                        "Nested irfft() with a tensor input can overwrite the spectrum. "
+                        "Assign irfft() directly to a real tensor first.");
+
           if (!detail::EnterLifecycle(lifecycle_depth_)) {
             return;
           }
@@ -782,10 +782,7 @@ namespace matx
         mutable uint8_t lifecycle_depth_ = 0;
         FFTNorm norm_;
         cuda::std::array<index_t, OpA::Rank()> out_dims_;
-        using ttype = cuda::std::conditional_t<is_complex_v<typename OpA::value_type>,
-                                          typename OpA::value_type,
-                                          typename scalar_to_complex<typename OpA::value_type>::ctype>;
-        // This should be tensor_impl_t, but need to work around issues with temp types returned in fft
+        using ttype = fft_output_t<typename OpA::value_type, Type>;
         mutable detail::tensor_impl_t<ttype, OpA::Rank()> tmp_out_;
         mutable ttype *ptr = nullptr;
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
@@ -795,7 +792,7 @@ namespace matx
 
       public:
         using matxop = bool;
-        using value_type = typename OpA::value_type;
+        using value_type = ttype;
         using matx_transform_op = bool;
         using fft2_xform_op = bool;
         using self_type = FFT2Op<OpA, PermDims, Direction, Type>;
@@ -829,31 +826,14 @@ namespace matx
             out_dims_[r] = a_.Size(r);
           }
 
-          if constexpr (Type == detail::FFTType::C2C) {
+          if constexpr (Type != detail::FFTType::C2C) {
+            // Real transforms pack the spectrum along the last requested axis.
+            int32_t axis = Rank() - 1;
             if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = out_dims_[perm_[0]];
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
+              axis = perm_[Rank() - 1];
             }
-          }
-          else if constexpr (Type == detail::FFTType::R2C) {
-            if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = out_dims_[perm_[0]] / 2 + 1;
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
-            }
-            else {
-              out_dims_[Rank() - 1] = out_dims_[Rank() - 1] / 2 + 1;
-              out_dims_[Rank() - 2] = out_dims_[Rank() - 2];
-            }
-          }
-          else {
-            if constexpr (!cuda::std::is_same_v<PermDims, no_permute_t>) {
-              out_dims_[perm_[0]] = 2 * (out_dims_[perm_[0]] - 1);
-              out_dims_[perm_[1]] = out_dims_[perm_[1]];
-            }
-            else {
-              out_dims_[Rank() - 1] = 2 * (out_dims_[Rank() - 1] - 1);
-              out_dims_[Rank() - 2] = out_dims_[Rank() - 2];
-            }
+            auto &length = out_dims_[axis];
+            length = Type == detail::FFTType::R2C ? length / 2 + 1 : 2 * (length - 1);
           }
 
 #if defined(MATX_EN_MATHDX) && defined(__CUDACC__)
@@ -915,7 +895,7 @@ namespace matx
                  " template <typename OpA> struct " + class_name + "  {\n" +
                  "  using input_type = typename OpA::value_type;\n" +
                  "  using matxop = bool;\n" +
-                 "  using value_type = input_type;\n" +
+                 "  using value_type = " + detail::type_to_string<value_type>() + ";\n" +
                  "  typename detail::inner_storage_or_self_t<detail::base_type_t<OpA>> a_;\n" +
                  "  constexpr static cuda::std::array<index_t, " + std::to_string(actual_rank) + "> out_dims_ = { " +
                  detail::array_to_string(out_dims_, actual_rank) + " };\n" +
@@ -1151,6 +1131,10 @@ namespace matx
         template <typename ShapeType, typename Executor>
         __MATX_INLINE__ void PreRun([[maybe_unused]] ShapeType &&shape, Executor &&ex) const noexcept
         {
+          static_assert(Type != FFTType::C2R || !is_tensor_view_v<OpA>,
+                        "Nested irfft2() with a tensor input can overwrite the spectrum. "
+                        "Assign irfft2() directly to a real tensor first.");
+
           if (!detail::EnterLifecycle(lifecycle_depth_)) {
             return;
           }

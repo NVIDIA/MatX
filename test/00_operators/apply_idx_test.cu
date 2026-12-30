@@ -11,8 +11,9 @@ using namespace matx::test;
 // Simple functor that accesses the current element using indices
 template<typename T>
 struct AccessCurrentFunctor {
+  // Preserve references with decltype(auto) to test that apply_idx deduces a non-reference value_type.
   template<typename Op>
-  __host__ __device__ auto operator()(cuda::std::array<index_t, 1> idx, const Op& op) const {
+  __host__ __device__ decltype(auto) operator()(cuda::std::array<index_t, 1> idx, const Op& op) const {
     return op(idx[0]);
   }
 };
@@ -123,6 +124,34 @@ struct DiagonalAccessFunctor {
   }
 };
 
+struct IndexReferenceFunctor {
+  template<typename Op>
+  __host__ __device__ const index_t& operator()(const cuda::std::array<index_t, 1>& idx, const Op&) const {
+    return idx[0];
+  }
+};
+
+struct DeviceIndexFunctor {
+  template<typename Op>
+  __device__ float operator()(cuda::std::array<index_t, 1> idx, const Op& op) const {
+    return op(idx[0]) + static_cast<float>(idx[0]);
+  }
+};
+
+// NVCC requires an extended lambda outside the private Google Test method.
+static void CheckApplyIdxDeviceCallables(tensor_t<float, 1> &out, const tensor_t<float, 1> &in, cudaExecutor &exec)
+{
+  auto increment = [] __device__ (auto idx, const auto &op) { return op(idx[0]) + 1.0f; };
+  auto twice = [] __device__ (float x) { return 2.0f * x; };
+  (out = matx::apply(twice, matx::apply_idx(increment, in))).run(exec);
+  exec.sync();
+  EXPECT_EQ(out(2), 2.0f * (in(2) + 1.0f));
+
+  (out = matx::apply(twice, matx::apply_idx(DeviceIndexFunctor{}, in))).run(exec);
+  exec.sync();
+  EXPECT_EQ(out(2), 2.0f * (in(2) + 2.0f));
+}
+
 TYPED_TEST(OperatorTestsNumericAllExecsWithoutJIT, ApplyIdxOp)
 {
   MATX_ENTER_HANDLER();
@@ -144,9 +173,24 @@ TYPED_TEST(OperatorTestsNumericAllExecsWithoutJIT, ApplyIdxOp)
     (t_out = matx::apply_idx(AccessCurrentFunctor<TestType>{}, t_in)).run(exec);
     // example-end apply-idx-test-1
     exec.sync();
+    MatXUtils::CheckElementType<TestType>(matx::apply_idx(AccessCurrentFunctor<TestType>{}, t_in));
+    MatXUtils::CheckElementType<float>(matx::apply_idx(ConstOverloadFunctor{}, t_in));
 
     for (index_t i = 0; i < t_in.Size(0); i++) {
       ASSERT_TRUE(MatXUtils::MatXTypeCompare(t_out(i), t_in(i)));
+    }
+    if constexpr (std::is_same_v<TestType, float>) {
+      auto indices = matx::apply_idx(IndexReferenceFunctor{}, t_in);
+      static_assert(std::is_same_v<decltype(indices(index_t{0})), index_t>);
+      auto index_out = make_tensor<index_t>({t_in.Size(0)});
+      (index_out = indices).run(exec);
+      exec.sync();
+      for (index_t i = 0; i < t_in.Size(0); ++i) {
+        EXPECT_EQ(index_out(i), i);
+      }
+      if constexpr (std::is_same_v<ExecType, cudaExecutor>) {
+        CheckApplyIdxDeviceCallables(t_out, t_in, exec);
+      }
     }
   }
 

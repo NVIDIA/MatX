@@ -807,11 +807,12 @@ template <typename Function, typename... Inputs> class distributed_apply_op {
 private:
   using first_input_type =
       remove_cvref_t<std::tuple_element_t<0, std::tuple<Inputs...>>>;
+  using local_op_type = decltype(matx::apply(
+      std::declval<const Function &>(), std::declval<const Inputs &>().LocalView(0)...));
 
 public:
   using distributed_expression = bool;
-  using value_type = remove_cvref_t<
-      std::invoke_result_t<Function, typename Inputs::value_type...>>;
+  using value_type = typename local_op_type::value_type;
   using distribution_type = typename first_input_type::distribution_type;
 
   static_assert(sizeof...(Inputs) > 0,
@@ -864,12 +865,6 @@ public:
       executor.ForEndpoint(
           out_fragment.endpoint, [&](cudaExecutor &local_executor) {
             auto local_op = MakeLocalOp(out_fragment.distribution_index);
-            static_assert(
-                cuda::std::is_same_v<
-                    remove_cvref_t<typename decltype(local_op)::value_type>,
-                    remove_cvref_t<typename Out::value_type>>,
-                "Distributed apply callable result must exactly match the "
-                "output type");
             (out.LocalView(local) = local_op).run(local_executor);
           });
     }
@@ -896,7 +891,7 @@ private:
         "Distributed apply inputs must have identical fragment layouts");
   }
 
-  auto MakeLocalOp(size_t distribution_index) const {
+  local_op_type MakeLocalOp(size_t distribution_index) const {
     return std::apply(
         [&](const auto &...input) {
           return matx::apply(

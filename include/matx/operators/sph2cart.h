@@ -35,6 +35,7 @@
 
 #include "matx/core/type_utils.h"
 #include "matx/operators/base_operator.h"
+#include "matx/operators/scalar_internal.h"
 
 namespace matx
 {
@@ -52,7 +53,9 @@ namespace matx
 
       public:
         using matxop = bool;
-        using value_type = typename T1::value_type;
+        using value_type = decltype(scalar_internal_sph2cart<WHICH>(
+            cuda::std::declval<extract_value_type_t<T1>>(), cuda::std::declval<extract_value_type_t<T2>>(),
+            cuda::std::declval<extract_value_type_t<T3>>()));
         using self_type = Sph2CartOp<T1, T2, T3, WHICH>;
 
         // Propagate dynamic tensor marker through expression tree
@@ -87,9 +90,11 @@ namespace matx
           return cuda::std::make_tuple(
             func_name,
             std::format("template <typename T1, typename T2, typename T3> struct {} {{\n"
-                "  using value_type = typename T1::value_type;\n"
                 "  using matxop = bool;\n"
                 "  constexpr static int WHICH_ = {};\n"
+                "  using value_type = decltype(scalar_internal_sph2cart<WHICH_>(\n"
+                "      cuda::std::declval<extract_value_type_t<T1>>(), cuda::std::declval<extract_value_type_t<T2>>(),\n"
+                "      cuda::std::declval<extract_value_type_t<T3>>()));\n"
                 "  constexpr static int Rank_ = {};\n"
                 "  constexpr static cuda::std::array<index_t, Rank_> out_dims_ = {{ {} }};\n"
                 "  typename detail::inner_storage_or_self_t<detail::base_type_t<T1>> theta_;\n"
@@ -101,13 +106,7 @@ namespace matx
                 "      auto theta = get_value<CapType>(theta_, indices...);\n"
                 "      auto phi = get_value<CapType>(phi_, indices...);\n"
                 "      auto r = get_value<CapType>(r_, indices...);\n"
-                "      if constexpr (WHICH_ == 0) {{\n"
-                "        return r * (scalar_internal_cos(phi) * scalar_internal_cos(theta));\n"
-                "      }} else if constexpr (WHICH_ == 1) {{\n"
-                "        return r * (scalar_internal_cos(phi) * scalar_internal_sin(theta));\n"
-                "      }} else {{\n"
-                "        return r * scalar_internal_sin(phi);\n"
-                "      }}\n"
+                "      return scalar_internal_sph2cart<WHICH_>(theta, phi, r);\n"
                 "    }} else {{\n"
                 "      return Vector<value_type, static_cast<index_t>(CapType::ept)>{{}};\n"
                 "    }}\n"
@@ -135,17 +134,11 @@ namespace matx
         __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto operator()(Is... indices) const
         {
           if constexpr (CapType::ept == ElementsPerThread::ONE) {
-            [[maybe_unused]] auto theta = get_value<CapType>(theta_, indices...);
-            [[maybe_unused]] auto phi = get_value<CapType>(phi_, indices...);
+            auto theta = get_value<CapType>(theta_, indices...);
+            auto phi = get_value<CapType>(phi_, indices...);
             auto r = get_value<CapType>(r_, indices...);
 
-            if constexpr (WHICH==0) { // X
-              return r * (scalar_internal_cos(phi) * scalar_internal_cos(theta));
-            } else if constexpr (WHICH==1) { // Y
-              return r * (scalar_internal_cos(phi) * scalar_internal_sin(theta));
-            } else {  // Z
-              return r * scalar_internal_sin(phi);
-            }
+            return scalar_internal_sph2cart<WHICH>(theta, phi, r);
           } else {
             return Vector<value_type, static_cast<index_t>(CapType::ept)>{};
           }

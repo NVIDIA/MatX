@@ -38,5 +38,28 @@ TYPED_TEST(OperatorTestsFloatNonComplexAllExecs, Sphere2Cart)
     ASSERT_NEAR(xi(i), x(i), thresh);
   }
 
+  // Each coordinate depends on a different subset of the inputs.
+  auto f = ones<float>({2});
+  auto d = ones<double>({2});
+  auto [az, el, radius] = cart2sph(f, f, d);
+  MatXUtils::CheckElementType<float>(az);
+  MatXUtils::CheckElementType<double>(el);
+  MatXUtils::CheckElementType<double>(radius);
+  auto [dx, dy, dz] = sph2cart(d, 0.0f, 1.0f);
+  MatXUtils::CheckElementType<double>(dx);
+  MatXUtils::CheckElementType<double>(dy);
+  MatXUtils::CheckElementType<float>(dz);
+
+  auto i = ones({1, 2});
+  auto radii = make_tensor<double>({2});
+  (radii = flatten(cuda::std::get<2>(cart2sph(i, 1, i)))).run(exec);
+  exec.sync();
+  EXPECT_NEAR(radii(0), cuda::std::sqrt(3.0), 1e-12);
+
+  auto xs = make_tensor<double>({2});
+  (xs = dx).run(exec);
+  exec.sync();
+  EXPECT_NEAR(xs(0), cuda::std::cos(1.0), 1e-12);
+
   MATX_EXIT_HANDLER();
 }

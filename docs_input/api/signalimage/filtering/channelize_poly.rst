@@ -3,7 +3,11 @@
 channelize_poly
 ===============
 
-Polyphase channelizer with a configurable number of channels
+Polyphase channelizer with a configurable number of channels.
+
+By default the complex output uses the wider precision of the input and filter.
+Matching half formats retain their precision. Mixing FP16 and BF16 selects
+single precision. Use ``PropOutput`` to specify the output type explicitly.
 
 .. versionadded:: 0.6.0
 

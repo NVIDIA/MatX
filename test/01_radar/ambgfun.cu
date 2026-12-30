@@ -68,7 +68,9 @@ TEST_F(RadarAmbiguityFunction, Cut2D)
       {2 * sig_size - 1,
        (index_t)pow(2, std::ceil(std::log2(2 * sig_size - 1)))});
 
-  (amf2dv = ambgfun(xv, 1e3, AMBGFUN_CUT_TYPE_2D, 1.0)).run();
+  auto magnitude = ambgfun(xv, 1e3, AMBGFUN_CUT_TYPE_2D, 1.0);
+  MatXUtils::CheckElementType<float>(magnitude);
+  (amf2dv = magnitude * 1.0f).run();
   MATX_TEST_ASSERT_COMPARE(pb, amf2dv, "amf_2d", 0.01);
 
   MATX_EXIT_HANDLER();

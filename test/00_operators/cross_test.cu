@@ -19,6 +19,12 @@ TYPED_TEST(OperatorTestsFloatNonComplexAllExecs, Cross)
     thresh = 0.08f;
   }
 
+  // The product promotes small integers and can have a wider type than the first input.
+  auto small = ones<short>({2});
+  MatXUtils::CheckElementType<int>(cross(small, small));
+  MatXUtils::CheckElementType<float>(cross(small, ones<float>({2})));
+  MatXUtils::CheckElementType<double>(cross(ones({3}), ones<double>({3})));
+
   {//batched 4 x 3
     pb->InitAndRunTVGenerator<TestType>("00_operators", "cross_operator", "run", {4, 3});
 

@@ -209,7 +209,7 @@ namespace matx {
         }
         
         // Only support C2C for JIT support
-        if constexpr (!is_complex_v<OpInputType>) {
+        if (fft_type_ != FFTType::C2C || !is_complex_v<OpInputType>) {
           return false;
         }
         

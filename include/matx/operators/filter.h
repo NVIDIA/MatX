@@ -38,6 +38,7 @@
 #include "matx/core/type_utils.h"
 #include "matx/core/nvtx.h"
 #include "matx/core/operator_utils.h"
+#include "matx/operators/conv.h"
 #include "matx/transforms/filter.h"
 
 namespace matx
@@ -146,12 +147,16 @@ namespace detail {
       FilterCoeffsRef<FilterType, NR, NNR> coeffs_;
       mutable uint8_t lifecycle_depth_ = 0;
       cuda::std::array<index_t, OpA::Rank()> out_dims_;
-      mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, OpA::Rank()> tmp_out_;
-      mutable typename remove_cvref_t<OpA>::value_type *ptr = nullptr;
+
+      // FIR-only filters use conv1d. IIR state uses the input sample type.
+      using input_t = typename remove_cvref_t<OpA>::value_type;
+      using out_t = cuda::std::conditional_t<NR == 0, conv1d_output_t<input_t, FilterType>, input_t>;
+      mutable detail::tensor_impl_t<out_t, OpA::Rank()> tmp_out_;
+      mutable out_t *ptr = nullptr;
 
     public:
       using matxop = bool;
-      using value_type = void;
+      using value_type = out_t;
       using matx_transform_op = bool;
       using filter_xform_op = bool;
 
@@ -186,7 +191,6 @@ namespace detail {
         return a_.Size(dim);
       }      
 
-      // This should never be called - but updated to follow pattern
       template <typename CapType, typename... Is>
       __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const {
         return tmp_out_.template operator()<CapType>(indices...);
@@ -259,6 +263,13 @@ namespace detail {
       template <typename ShapeType, typename Executor>
       __MATX_INLINE__ void PreRun([[maybe_unused]] ShapeType &&shape, Executor &&ex) const noexcept
       {
+        // Direct convolution accumulates in its destination type. An integral
+        // temporary would truncate every partial sum for floating-point samples.
+        static_assert(!(cuda::std::is_integral_v<out_t> &&
+                        cuda::std::is_floating_point_v<promote_half_t<input_t>>),
+                      "Nested FIR filter() with floating-point samples and integral taps is unsupported. "
+                      "Use floating-point taps or assign filter() directly to a floating-point tensor.");
+
         if (!detail::EnterLifecycle(lifecycle_depth_)) {
           return;
         }

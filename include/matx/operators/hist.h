@@ -52,12 +52,13 @@ namespace detail {
       int num_levels_;
       mutable uint8_t lifecycle_depth_ = 0;
       cuda::std::array<index_t, OpA::Rank()> out_dims_;
+      // TODO: Support index_t as an accumulation type for hist().
       mutable detail::tensor_impl_t<int, OpA::Rank()> tmp_out_;
       mutable int *ptr = nullptr;
 
     public:
       using matxop = bool;
-      using value_type = typename OpA::value_type;
+      using value_type = int;
       using matx_transform_op = bool;
       using hist_xform_op = bool;
 

@@ -50,12 +50,18 @@ namespace matx
     // dimension the direct method supports; longer requires MATX_C_METHOD_FFT.
     static constexpr int CONV1D_MAX_MIN_DIMENSION_DIRECT = 1024;
 
+    // TODO: Make the result type independent of operand order. Use the wider
+    // scalar precision and return complex if either operand is complex.
+    // Support mixed precision in both direct and FFT convolution before
+    // sharing this rule across convolution, correlation and FIR filters.
+    template <typename A, typename B>
+    using conv1d_output_t = cuda::std::conditional_t<is_complex_v<A>, A, B>;
+
     template <typename OpA, typename OpB, typename PermDims>
     class Conv1DOp : public BaseOp<Conv1DOp<OpA, OpB, PermDims>>
     {
       private:
-        using out_t = cuda::std::conditional_t<is_complex_v<typename OpA::value_type>,
-              typename OpA::value_type, typename OpB::value_type>;
+        using out_t = conv1d_output_t<typename OpA::value_type, typename OpB::value_type>;
         constexpr static int max_rank = cuda::std::max(OpA::Rank(), OpB::Rank());
         typename detail::base_type_t<OpA> a_;
         typename detail::base_type_t<OpB> b_;

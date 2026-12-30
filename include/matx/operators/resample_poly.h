@@ -46,8 +46,11 @@ namespace detail {
   class ResamplePolyOp : public BaseOp<ResamplePolyOp<OpA, FilterType>>
   {
     private:
-      using out_t = cuda::std::conditional_t<is_complex_v<typename OpA::value_type>,
-            typename FilterType::value_type, typename FilterType::value_type>;
+      // TODO: Default accumulation and output to the wider precision of the input
+      // and filter. Support explicit overrides with PropAccum and PropOutput.
+      using out_t = cuda::std::conditional_t<
+          is_complex_v<typename OpA::value_type> && !is_complex_v<typename FilterType::value_type>,
+          typename OpA::value_type, typename FilterType::value_type>;
       typename detail::base_type_t<OpA> a_;
       typename detail::base_type_t<FilterType> f_;
       index_t up_;

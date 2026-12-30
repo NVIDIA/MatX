@@ -245,9 +245,11 @@ TYPED_TEST(SarBpTestDoubleType, ZeroDifferentialRangeUsesFftShiftBin)
       range_profiles(0, num_range_bins / 2) = SAMPLE;
 
       params.features = features;
-      (image = matx::experimental::sar_bp(
+      auto backprojection = matx::experimental::sar_bp(
           zero_image, range_profiles, platform_positions, voxel_locations,
-          range_to_mcp, params)).run(this->exec);
+          range_to_mcp, params);
+      MatXUtils::CheckElementType<complex_t>(backprojection);
+      (image = backprojection * 1.0).run(this->exec);
       this->exec.sync();
 
       EXPECT_NEAR(image(0, 0).real(), SAMPLE.real(), 1.0e-12);

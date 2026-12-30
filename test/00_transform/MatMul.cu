@@ -903,7 +903,6 @@ TYPED_TEST(MatMulTestFloatTypes, MediumRectBatched3DStridedBatch)
 
 TYPED_TEST(MatMulTestFloatNonComplexTypes, MixedTypes)
 {
-  // a -> complex, b -> real, c -> complex
   MATX_ENTER_HANDLER();
   using TestType = cuda::std::tuple_element_t<0, TypeParam>;
   using ExecType = cuda::std::tuple_element_t<1, TypeParam>;
@@ -928,6 +927,31 @@ TYPED_TEST(MatMulTestFloatNonComplexTypes, MixedTypes)
 
     (c = matmul(a, b)).run(this->exec);
     MATX_TEST_ASSERT_COMPARE(this->pb, c, "c", this->thresh);
+
+    // With the complex operand on the right, the temporary must retain its imaginary part.
+    if constexpr (std::is_same_v<TestType, float> && is_cuda_executor_v<ExecType>) {
+      using RealBatches = experimental::distributed_tensor_t<float, 3>;
+      using ComplexBatches = experimental::distributed_tensor_t<ComplexTestType, 3>;
+      using Product = decltype(matmul(std::declval<RealBatches>(), std::declval<ComplexBatches>()));
+      static_assert(std::is_same_v<typename Product::value_type, ComplexTestType>);
+
+      auto left = ones<float>({2, 2});
+      auto right = make_tensor<ComplexTestType>({2, 2});
+      auto result = make_tensor<ComplexTestType>({2, 2});
+      auto vec = make_tensor<ComplexTestType>({2});
+      auto product = make_tensor<ComplexTestType>({2});
+      (right = ComplexTestType{1, 1}).run(this->exec);
+      (vec = ComplexTestType{1, 1}).run(this->exec);
+      (result = matmul(left, right) * 1.0f).run(this->exec);
+      (product = matvec(left, vec) * 1.0f).run(this->exec);
+      this->exec.sync();
+      EXPECT_EQ(result(0, 0), ComplexTestType(2, 2));
+      EXPECT_EQ(product(0), ComplexTestType(2, 2));
+
+      (result = outer(ones<float>({2}), vec) * 1.0f).run(this->exec);
+      this->exec.sync();
+      EXPECT_EQ(result(1, 1), ComplexTestType(1, 1));
+    }
   }
   MATX_EXIT_HANDLER();
 }

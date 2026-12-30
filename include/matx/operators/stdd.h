@@ -50,12 +50,13 @@ namespace detail {
       int ddof_;
       mutable uint8_t lifecycle_depth_ = 0;
       cuda::std::array<index_t, ORank> out_dims_;
-      mutable detail::tensor_impl_t<typename remove_cvref_t<OpA>::value_type, ORank> tmp_out_;
-      mutable typename remove_cvref_t<OpA>::value_type *ptr = nullptr;
+      using out_type = typename inner_op_type_t<typename remove_cvref_t<OpA>::value_type>::type;
+      mutable detail::tensor_impl_t<out_type, ORank> tmp_out_;
+      mutable out_type *ptr = nullptr;
 
     public:
       using matxop = bool;
-      using value_type = typename remove_cvref_t<OpA>::value_type;
+      using value_type = out_type;
       using matx_transform_op = bool;
       using stdd_xform_op = bool;
 

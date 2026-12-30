@@ -231,6 +231,13 @@ TYPED_TEST(ResamplePolyHostTest, SmallSignalsMatchReference)
       AssertNearResampleValue(b(i), expected[static_cast<size_t>(i)], 1.0e-5);
     }
 
+    if constexpr (is_complex_v<TestType>) {
+      if (tc.up == 1 && tc.down == 3) {
+        (b = resample_poly(a, ones<float>({1}), tc.up, tc.down) * 2.0f).run(exec);
+        EXPECT_EQ(b(1), a(3) * 2.0f);
+      }
+    }
+
     if (tc.a_len == 7 && tc.f_len == 5) {
       (b = resample_poly(shift<0>(shift<0>(a, 1), -1),
                          shift<0>(shift<0>(f, 1), -1),
@@ -690,6 +697,16 @@ TYPED_TEST(ResamplePolyTestNonHalfFloatTypes, Downsample)
         bj = b(j);
       }
       ASSERT_NEAR(aj, bj, this->thresh);
+    }
+
+    if constexpr (is_complex_v<TestType>) {
+      // A real tap must preserve both components in a nested resample.
+      using Real = typename TestType::value_type;
+      auto sampled = resample_poly(a, ones<Real>({1}), up, down);
+      MatXUtils::CheckElementType<TestType>(sampled);
+      (b = sampled * Real{2}).run(this->exec);
+      this->exec.sync();
+      EXPECT_EQ(b(1), a(down) * Real{2});
     }
   }
 

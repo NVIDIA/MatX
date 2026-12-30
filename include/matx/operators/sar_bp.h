@@ -217,15 +217,15 @@ namespace detail {
     static_assert(RangeProfilesType::Rank() == 2, "Phase history must be a 2D tensor");
     static_assert(ImageType::Rank() == 2, "Image must be a 2D tensor");
     private:
-      using out_t = typename detail::base_type_t<ImageType>;
+      using out_t = typename ImageType::value_type;
       SarBpParams params_;
       typename detail::base_type_t<ImageType> initial_image_;
       typename detail::base_type_t<RangeProfilesType> range_profiles_;
       typename detail::base_type_t<PlatPosType> platform_positions_;
       typename detail::base_type_t<VoxLocType> voxel_locations_;
       typename detail::base_type_t<RangeToMcpType> range_to_mcp_;
-      cuda::std::array<index_t, RangeProfilesType::Rank()> out_dims_;
-      mutable detail::tensor_impl_t<out_t, RangeProfilesType::Rank()> tmp_out_;
+      cuda::std::array<index_t, ImageType::Rank()> out_dims_;
+      mutable detail::tensor_impl_t<out_t, ImageType::Rank()> tmp_out_;
       mutable out_t *ptr = nullptr;
       mutable uint8_t lifecycle_depth_ = 0;
 
@@ -247,26 +247,26 @@ namespace detail {
       __MATX_HOST__ __MATX_INLINE__ auto Data() const noexcept { return ptr; }
 
       // Const versions
-      template <ElementsPerThread EPT, typename... Is>
+      template <typename CapType, typename... Is>
       __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const {
-        return tmp_out_.template operator()<EPT>(indices...);
+        return tmp_out_.template operator()<CapType>(indices...);
       }
 
       template <typename... Is>
       __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const {
-        return this->operator()<detail::ElementsPerThread::ONE>(indices...);
+        return this->operator()<detail::DefaultCapabilities>(indices...);
       }
 
 
-      template <OperatorCapability Cap>
-      __MATX_INLINE__ __MATX_HOST__ auto get_capability() const {
+      template <OperatorCapability Cap, typename InType>
+      __MATX_INLINE__ __MATX_HOST__ auto get_capability(InType &in) const {
         auto self_has_cap = capability_attributes<Cap>::default_value;
         return combine_capabilities<Cap>(self_has_cap,
-                                           detail::get_operator_capability<Cap>(initial_image_),
-                                           detail::get_operator_capability<Cap>(range_profiles_),
-                                           detail::get_operator_capability<Cap>(platform_positions_),
-                                           detail::get_operator_capability<Cap>(voxel_locations_),
-                                           detail::get_operator_capability<Cap>(range_to_mcp_));
+                                           detail::get_operator_capability<Cap>(initial_image_, in),
+                                           detail::get_operator_capability<Cap>(range_profiles_, in),
+                                           detail::get_operator_capability<Cap>(platform_positions_, in),
+                                           detail::get_operator_capability<Cap>(voxel_locations_, in),
+                                           detail::get_operator_capability<Cap>(range_to_mcp_, in));
       }
 
       template <typename Out, typename Executor>

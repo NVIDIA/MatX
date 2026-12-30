@@ -175,13 +175,17 @@ TYPED_TEST(ReductionTestsComplexNonHalfTypesAllExecs, VarianceStdComplex)
   (t0 = var(t1)).run(exec);
   MATX_TEST_ASSERT_COMPARE(pb, t0, "var_ub", 0.01);
 
-  (t0 = var(t1, 0)).run(exec);
+  auto var_ml = var(t1, 0);
+  MatXUtils::CheckElementType<typename TestType::value_type>(var_ml);
+  (t0 = var_ml * 1.0f).run(exec);
   MATX_TEST_ASSERT_COMPARE(pb, t0, "var_ml", 0.01);
 
   (t0 = stdd(t1)).run(exec);
   MATX_TEST_ASSERT_COMPARE(pb, t0, "std_ub", 0.01);
 
-  (t0 = stdd(t1, 0)).run(exec);
+  auto stdd_ml = stdd(t1, 0);
+  MatXUtils::CheckElementType<typename TestType::value_type>(stdd_ml);
+  (t0 = stdd_ml * 1.0f).run(exec);
   MATX_TEST_ASSERT_COMPARE(pb, t0, "std_ml", 0.01);
 
   MATX_EXIT_HANDLER();

@@ -326,10 +326,6 @@ public:
       }
     }
     else {
-      // Just call the convolution kernel directly if they
-      // don't require recursive coefficients. Default to SAME. Do we want to
-      // use SAME here or give them an option? IIR doesn't have the same concept
-      //
       // SAME mode produces max(signal length, taps) samples, but the output
       // matches the input, so the signal must be at least as long as the taps.
       const auto [sig_len, batches] = FilterSignalShape(i);
@@ -343,8 +339,13 @@ public:
       }
       auto taps = make_tensor<FilterType>(d_tables_ + NREC_OFFSET,
                                           {static_cast<index_t>(num_non_recursive)});
-      conv1d_impl(o, i, taps, matxConvCorrMode_t::MATX_C_MODE_SAME,
-                  matxConvCorrMethod_t::MATX_C_METHOD_DIRECT, exec);
+      // Broadcast the taps and call direct convolution without instantiating
+      // the FFT path, which requires matching input and coefficient precision.
+      auto shape = Shape(i);
+      shape.back() = matxKeepDim;
+      auto batched_taps = clone<InType::Rank()>(taps, shape);
+      matxDirectConv1DInternal<base_type_t<OutType>, base_type_t<InType>, base_type_t<decltype(batched_taps)>>(
+          o, i, batched_taps, MATX_C_MODE_SAME, exec);
     }
 #endif
   }

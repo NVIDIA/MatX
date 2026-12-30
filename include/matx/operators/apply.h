@@ -50,15 +50,41 @@ namespace matx
    * the size is also taken from the first input operator.
    */
   namespace detail {
+    // apply and apply_idx invoke the stored functor through a const reference.
+    // Use const Func& to deduce value_type from the same overload used at execution.
+    //
+    // During host compilation, NVCC replaces a device-only lambda with a placeholder.
+    // cuda::std::invoke_result_t rejects these lambdas when NVCC cannot preserve
+    // their return type, so both operators use decltype on a call expression.
+    // The placeholder only provides a non-const operator(), even for a const-callable
+    // lambda. Use Func& only for that unevaluated host call. Device compilation
+    // still uses const Func&.
+    template <typename Func>
+#if defined(__NVCC__) && defined(__CUDACC_EXTENDED_LAMBDA__) && !defined(__CUDA_ARCH__)
+    using apply_func_ref_t = cuda::std::conditional_t<__nv_is_extended_device_lambda_closure_type(Func),
+                                                     Func &, const Func &>;
+#else
+    using apply_func_ref_t = const Func &;
+#endif
+
+    // Even with an explicit value_type return, deducing get_value's return
+    // type can instantiate a nested apply or apply_idx operator() body on
+    // the host. That body cannot call NVCC's device-only lambda placeholder
+    // through a const reference. Propagate this tag through the expression
+    // to select a declaration-only overload for type deduction.
+    struct ApplyTypeQuery : DefaultCapabilities {};
+
     template <typename Func, typename... Ops>
     class ApplyOp : public BaseOp<ApplyOp<Func, Ops...>>
     {
       public:
         using matxop = bool;
         
-        // Deduce value_type from the lambda function's return type
         using first_op_type = cuda::std::tuple_element_t<0, cuda::std::tuple<Ops...>>;
-        using value_type = decltype(cuda::std::declval<Func>()(cuda::std::declval<typename Ops::value_type>()...));
+
+        using value_type = remove_cvref_t<decltype(cuda::std::declval<apply_func_ref_t<Func>>()(
+            get_value<ApplyTypeQuery>(cuda::std::declval<const base_type_t<Ops>&>(),
+                cuda::std::array<index_t, first_op_type::Rank()>{})...))>;
         using self_type = ApplyOp<Func, Ops...>;
 
         __MATX_INLINE__ std::string str() const { return "apply()"; }
@@ -75,14 +101,19 @@ namespace matx
           }
         }
 
+        // Only used in unevaluated expressions.
         template <typename CapType, typename... Is>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const
+          requires cuda::std::is_same_v<CapType, ApplyTypeQuery>
+        __MATX_HOST__ __MATX_DEVICE__ value_type operator()(Is...) const;
+
+        template <typename CapType, typename... Is>
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto operator()(Is... indices) const
         {
           return apply_impl<CapType>(cuda::std::index_sequence_for<Ops...>{}, indices...);
         }
 
         template <typename... Is>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) operator()(Is... indices) const
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto operator()(Is... indices) const
         {
           return this->operator()<DefaultCapabilities>(indices...);
         }
@@ -134,9 +165,9 @@ namespace matx
         Func func_;
         cuda::std::tuple<typename detail::base_type_t<Ops>...> ops_;
         cuda::std::array<index_t, first_op_type::Rank()> sizes_;
-        // Helper to apply the lambda function to all operators
+        // Return by value so references to computed arguments are copied before the temporaries expire.
         template <typename CapType, size_t... Is, typename... Indices>
-        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ decltype(auto) apply_impl(
+        __MATX_INLINE__ __MATX_DEVICE__ __MATX_HOST__ auto apply_impl(
             cuda::std::index_sequence<Is...>, Indices... indices) const
         {
           using out_type = decltype(cuda::std::get<0>(ops_).template operator()<CapType>(indices...));
@@ -145,7 +176,7 @@ namespace matx
             auto op_results = cuda::std::make_tuple(cuda::std::get<Is>(ops_).template operator()<CapType>(indices...)...);
             
             // Deduce the result type by calling func_ on scalar elements
-            using result_element_type = decltype(func_(cuda::std::get<Is>(op_results).data[0]...));
+            using result_element_type = remove_cvref_t<decltype(func_(cuda::std::get<Is>(op_results).data[0]...))>;
             Vector<result_element_type, static_cast<int>(CapType::ept)> result;
             
             // Unroll loop to call func_ on each element of the vectors

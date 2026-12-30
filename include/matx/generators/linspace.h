@@ -106,12 +106,12 @@ namespace matx
                 "  {{\n"
                 "    cuda::std::array idx{{indices...}};\n"
                 "    if constexpr (sizeof...(indices) == 1) {{\n"
-                "      return firsts_[0] + steps_[0] * static_cast<T>(idx[0]);\n"
+                "      return static_cast<T>(firsts_[0] + steps_[0] * static_cast<T>(idx[0]));\n"
                 "    }} else {{\n"
                 "      if (axis_ == 0) {{\n"
-                "        return firsts_[idx[1]] + steps_[idx[1]] * static_cast<T>(idx[0]);\n"
+                "        return static_cast<T>(firsts_[idx[1]] + steps_[idx[1]] * static_cast<T>(idx[0]));\n"
                 "      }} else {{\n"
-                "        return firsts_[idx[0]] + steps_[idx[0]] * static_cast<T>(idx[1]);\n"
+                "        return static_cast<T>(firsts_[idx[0]] + steps_[idx[0]] * static_cast<T>(idx[1]));\n"
                 "      }}\n"
                 "    }}\n"
                 "  }}\n"
@@ -145,7 +145,9 @@ namespace matx
           count_ = count;
           for (int i = 0; i < NUM_RC; ++i) {
             firsts_[i] = firsts[i];
-            steps_[i] = (count > 1) ? (lasts[i] - firsts[i]) / static_cast<T>(count - 1) : static_cast<T>(0);
+            steps_[i] = (count > 1)
+                ? static_cast<T>((lasts[i] - firsts[i]) / static_cast<T>(count - 1))
+                : static_cast<T>(0);
           }
         }
 
@@ -187,12 +189,12 @@ namespace matx
           static_assert(sizeof...(indices) == Rank(), "Number of indices incorrect in linspace");
           cuda::std::array idx{indices...};
           if constexpr (sizeof...(indices) == 1) {
-            return firsts_[0] + steps_[0] * static_cast<T>(idx[0]);
+            return static_cast<T>(firsts_[0] + steps_[0] * static_cast<T>(idx[0]));
           } else {
             if (axis_ == 0) {
-              return firsts_[idx[1]] + steps_[idx[1]] * static_cast<T>(idx[0]);
+              return static_cast<T>(firsts_[idx[1]] + steps_[idx[1]] * static_cast<T>(idx[0]));
             } else {
-              return firsts_[idx[0]] + steps_[idx[0]] * static_cast<T>(idx[1]);
+              return static_cast<T>(firsts_[idx[0]] + steps_[idx[0]] * static_cast<T>(idx[1]));
             }
           }
         }

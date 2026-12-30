@@ -55,7 +55,8 @@ namespace matx
 
       public:
         using matxop = bool;
-        using value_type = typename T1::value_type;
+        using value_type = remove_cvref_t<decltype(cuda::std::declval<typename T2::value_type>() *
+                                                   cuda::std::declval<typename T1::value_type>())>;
         using self_type = KronOp<T1, T2, DIM>;
 
         // Propagate dynamic tensor marker through expression tree
@@ -88,7 +89,8 @@ namespace matx
           return cuda::std::make_tuple(
             func_name,
             std::format("template <typename T1, typename T2> struct {} {{\n"
-                "  using value_type = typename T1::value_type;\n"
+                "  using value_type = remove_cvref_t<decltype(cuda::std::declval<typename T2::value_type>() *\n"
+                "                                             cuda::std::declval<typename T1::value_type>())>;\n"
                 "  using matxop = bool;\n"
                 "  constexpr static int Rank_ = {};\n"
                 "  constexpr static cuda::std::array<index_t, Rank_> out_dims_ = {{ {} }};\n"

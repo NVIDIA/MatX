@@ -297,6 +297,30 @@ static __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ auto scalar_internal_min(T1
   return (v1 < v2) ? v1 : v2;
 }
 
+template <int WHICH, typename T1, typename T2, typename T3>
+static __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ auto scalar_internal_cart2sph(
+    T1 x, T2 y, [[maybe_unused]] T3 z) {
+  if constexpr (WHICH == 0) {
+    return scalar_internal_atan2(y, x);
+  } else if constexpr (WHICH == 1) {
+    return scalar_internal_atan2(z, scalar_internal_sqrt(x * x + y * y));
+  } else {
+    return scalar_internal_sqrt(x * x + y * y + z * z);
+  }
+}
+
+template <int WHICH, typename T1, typename T2, typename T3>
+static __MATX_INLINE__ __MATX_HOST__ __MATX_DEVICE__ auto scalar_internal_sph2cart(
+    [[maybe_unused]] T1 theta, T2 phi, T3 r) {
+  if constexpr (WHICH == 0) {
+    return r * (scalar_internal_cos(phi) * scalar_internal_cos(theta));
+  } else if constexpr (WHICH == 1) {
+    return r * (scalar_internal_cos(phi) * scalar_internal_sin(theta));
+  } else {
+    return r * scalar_internal_sin(phi);
+  }
+}
+
 } // namespace detail
 } // namespace matx
 

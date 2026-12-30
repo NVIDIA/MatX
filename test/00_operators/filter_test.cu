@@ -622,6 +622,40 @@ TYPED_TEST(FilterTestsFloatNonComplexNonHalfCUDA, FIROnlyMatchesConv1d)
   MATX_EXIT_HANDLER();
 }
 
+TEST(FilterTests, NestedFilterResultType)
+{
+  MATX_ENTER_HANDLER();
+  using Complex = cuda::std::complex<float>;
+  cudaExecutor exec{};
+  auto x = make_tensor<float>({2});
+  x(0) = 1.0f;
+  x(1) = 2.0f;
+  constexpr double tap = 1.0 + 0x1p-30;
+  auto fir = filter(x, cuda::std::array<double, 0>{}, Taps<double>(tap));
+  auto iir = filter(x, Taps<double>(0.5), Taps<double>(tap));
+  auto complex_fir = filter(x, cuda::std::array<Complex, 0>{}, cuda::std::array<Complex, 1>{Complex{1, 2}});
+  MatXUtils::CheckElementType<double>(fir);
+  MatXUtils::CheckElementType<float>(iir);
+  MatXUtils::CheckElementType<Complex>(complex_fir);
+  MatXUtils::CheckElementType<double>(conv1d(x, ones<double>({1}), MATX_C_MODE_SAME));
+  MatXUtils::CheckElementType<Complex>(conv1d(x, ones<Complex>({1}), MATX_C_MODE_SAME));
+
+  auto real_out = make_tensor<double>({2});
+  auto complex_out = make_tensor<Complex>({2});
+  // Like conv1d, real samples use the tap type even when the samples have higher precision.
+  using FloatFir = decltype(filter(real_out, cuda::std::array<float, 0>{}, Taps<float>(1)));
+  using ComplexFir = decltype(filter(complex_out, cuda::std::array<float, 0>{}, Taps<float>(1)));
+  static_assert(std::is_same_v<typename FloatFir::value_type, float>);
+  static_assert(std::is_same_v<typename ComplexFir::value_type, Complex>);
+
+  (real_out = fir * 2.0).run(exec);
+  (complex_out = complex_fir * 2.0f).run(exec);
+  exec.sync();
+  EXPECT_EQ(real_out(0), 2.0 * tap);
+  EXPECT_EQ(complex_out(1), Complex(4, 8));
+  MATX_EXIT_HANDLER();
+}
+
 // Real coefficient sets from SciPy filter designs, over several chunks
 TYPED_TEST(FilterTestsFloatNonComplexNonHalfCUDA, IIRMatchesScipyLfilter)
 {
@@ -823,6 +857,14 @@ TEST(FilterTests, FIROnlyNonFloatCoefficients)
   MATX_ENTER_HANDLER();
   cudaExecutor exec{};
   RunFIRvsConv1d(exec, 1000, cuda::std::array<int, 3>{1, 2, -3});
+
+  // Direct assignment accumulates in the floating-point destination.
+  auto in = make_tensor<float>({2});
+  auto out = make_tensor<float>({2});
+  in(0) = in(1) = 0.5f;
+  (out = filter(in, cuda::std::array<int, 0>{}, cuda::std::array<int, 2>{1, 1})).run(exec);
+  exec.sync();
+  EXPECT_EQ(out(1), 1.0f);
   MATX_EXIT_HANDLER();
 }
 

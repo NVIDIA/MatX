@@ -35,6 +35,7 @@
 
 #include "matx/core/type_utils.h"
 #include "matx/operators/base_operator.h"
+#include "matx/operators/scalar_internal.h"
 
 namespace matx
 {
@@ -52,7 +53,9 @@ namespace matx
 
       public:
         using matxop = bool;
-        using value_type = typename T1::value_type;
+        using value_type = decltype(scalar_internal_cart2sph<WHICH>(
+            cuda::std::declval<extract_value_type_t<T1>>(), cuda::std::declval<extract_value_type_t<T2>>(),
+            cuda::std::declval<extract_value_type_t<T3>>()));
         using self_type = Cart2SphOp<T1, T2, T3, WHICH>;
 
         // Propagate dynamic tensor marker through expression tree
@@ -87,9 +90,11 @@ namespace matx
           return cuda::std::make_tuple(
             func_name,
             std::format("template <typename T1, typename T2, typename T3> struct {} {{\n"
-                "  using value_type = typename T1::value_type;\n"
                 "  using matxop = bool;\n"
                 "  constexpr static int WHICH_ = {};\n"
+                "  using value_type = decltype(scalar_internal_cart2sph<WHICH_>(\n"
+                "      cuda::std::declval<extract_value_type_t<T1>>(), cuda::std::declval<extract_value_type_t<T2>>(),\n"
+                "      cuda::std::declval<extract_value_type_t<T3>>()));\n"
                 "  constexpr static int Rank_ = {};\n"
                 "  constexpr static cuda::std::array<index_t, Rank_> out_dims_ = {{ {} }};\n"
                 "  typename detail::inner_storage_or_self_t<detail::base_type_t<T1>> x_;\n"
@@ -101,13 +106,7 @@ namespace matx
                 "      auto x = get_value<CapType>(x_, indices...);\n"
                 "      auto y = get_value<CapType>(y_, indices...);\n"
                 "      auto z = get_value<CapType>(z_, indices...);\n"
-                "      if constexpr (WHICH_ == 0) {{\n"
-                "        return scalar_internal_atan2(y, x);\n"
-                "      }} else if constexpr (WHICH_ == 1) {{\n"
-                "        return scalar_internal_atan2(z, scalar_internal_sqrt(x * x + y * y));\n"
-                "      }} else {{\n"
-                "        return scalar_internal_sqrt(x * x + y * y + z * z);\n"
-                "      }}\n"
+                "      return scalar_internal_cart2sph<WHICH_>(x, y, z);\n"
                 "    }} else {{\n"
                 "      return Vector<value_type, static_cast<index_t>(CapType::ept)>{{}};\n"
                 "    }}\n"
@@ -137,15 +136,9 @@ namespace matx
           if constexpr (CapType::ept == ElementsPerThread::ONE) {
             auto x = get_value<CapType>(x_, indices...);
             auto y = get_value<CapType>(y_, indices...);
-            [[maybe_unused]] auto z = get_value<CapType>(z_, indices...);
+            auto z = get_value<CapType>(z_, indices...);
 
-            if constexpr (WHICH==0) { // theta
-              return scalar_internal_atan2(y, x);
-            } else if constexpr (WHICH==1) { // phi
-              return scalar_internal_atan2(z, scalar_internal_sqrt(x * x + y * y));
-            } else {  // r
-              return scalar_internal_sqrt(x * x + y * y + z * z);
-            }
+            return scalar_internal_cart2sph<WHICH>(x, y, z);
           }
           else {
             return Vector<value_type, static_cast<index_t>(CapType::ept)>{};

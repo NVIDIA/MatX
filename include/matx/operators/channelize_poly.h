@@ -49,13 +49,14 @@ namespace detail {
   class ChannelizePolyOp : public BaseOp<ChannelizePolyOp<OpA, FilterType, CurrentProps...>>
   {
     private:
-      // Channelizer outputs are complex-valued due to the IFFT that is applied
-      // to the filtered per-channel values. The output type is the higher of
-      // the precisions of the input and filter. For example, if the input has
-      // type cuda::std::complex<float> and the filter has type double, out_t
-      // will be cuda::std::complex<double>.
-      using default_out_t = cuda::std::common_type_t<
-        ::matx::detail::complex_from_scalar_t<typename OpA::value_type>, ::matx::detail::complex_from_scalar_t<typename FilterType::value_type>>;
+      // Select precision before wrapping the result. Mixed complex conversions
+      // can otherwise select half even when the other operand is double.
+      using input_scalar_t = typename inner_op_type_t<typename OpA::value_type>::type;
+      using filter_scalar_t = typename inner_op_type_t<typename FilterType::value_type>::type;
+      using default_scalar_t = cuda::std::conditional_t<
+        cuda::std::is_same_v<input_scalar_t, filter_scalar_t>, input_scalar_t,
+        cuda::std::common_type_t<promote_half_t<input_scalar_t>, promote_half_t<filter_scalar_t>>>;
+      using default_out_t = complex_from_scalar_t<default_scalar_t>;
       using out_t = get_property_or<PropOutput, default_out_t, CurrentProps...>::type;
       static_assert(is_complex_v<out_t>, "Output type of channelize_poly must be complex");
       typename detail::base_type_t<OpA> a_;

@@ -3,7 +3,9 @@
 resample_poly
 =============
 
-Polyphase resampler with a configurable up and downsample rate
+Polyphase resampler with configurable upsampling and downsampling factors.
+The resampled signal is complex when either the signal or the filter has a
+supported complex floating-point type.
 
 .. versionadded:: 0.6.0
 
